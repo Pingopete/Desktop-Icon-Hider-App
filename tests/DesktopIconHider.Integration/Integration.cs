@@ -26,6 +26,7 @@ internal static partial class Integration
                 case "--taskbar-lease": RunTaskbarLeaseChecks(report, path); break;
                 case "--taskbar-gradient": RunGradientFixture(report); break;
                 case "--native-taskbar-trial": RunNativeTaskbarTrial(report, path); break;
+                case "--native-cached-taskbar": RunNativeCachedTaskbar(report, path); break;
                 case "--taskbar-readiness": ReadNativeTaskbarReadiness(report); break;
                 case "--fixture": RunFixture(report); break;
                 case "--fade-trace": RunFadeTrace(report); break;
@@ -42,6 +43,7 @@ internal static partial class Integration
                 case "--cover-order-probe": RunCoverOrderProbe(report); break;
                 case "--artwork-catalog": RunArtworkCatalog(report); break;
                 case "--artwork-pixels": RunArtworkPixels(report); break;
+                case "--taskbar-artwork-capture": RunTaskbarArtworkCapture(report, path); break;
                 case "--wide-owned": RunWideOwned(report); break;
                 case "--perf": RunPerformance(report); break;
                 case "--latency": RunVisibleLatency(report); break;

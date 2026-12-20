@@ -3,6 +3,26 @@ using DesktopIconHider;
 
 internal static partial class Integration
 {
+    private static void RunTaskbarArtworkCapture(StringBuilder report, string path)
+    {
+        var snapshot = new NativeTaskbar().Read() ?? throw new InvalidOperationException("No taskbar was available.");
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        ArtworkTile? cached = TaskbarArtwork.Capture(snapshot.Window.Hwnd, snapshot.Dock.Size);
+        Check(cached is not null, "Explorer did not return usable taskbar pixels.");
+        using var image = new Bitmap(cached!.Size.Width, cached.Size.Height,
+            System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        var bits = image.LockBits(new Rectangle(Point.Empty, image.Size), System.Drawing.Imaging.ImageLockMode.WriteOnly,
+            System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        try
+        {
+            for (int y = 0; y < image.Height; y++)
+                System.Runtime.InteropServices.Marshal.Copy(cached.Pixels, y * image.Width, bits.Scan0 + y * bits.Stride, image.Width);
+        }
+        finally { image.UnlockBits(bits); }
+        image.Save(path + ".png", System.Drawing.Imaging.ImageFormat.Png);
+        report.AppendLine($"Taskbar capture {cached.Size.Width}×{cached.Size.Height}, colors {cached.Pixels.Distinct().Count()}, {timer.ElapsedMilliseconds} ms.");
+    }
+
     private static void RunArtworkCatalog(StringBuilder report)
     {
         var screen = Screen.PrimaryScreen ?? throw new InvalidOperationException("The primary display was unavailable.");
@@ -68,8 +88,62 @@ internal static partial class Integration
         Check(surface.Draw(frame) && ReadPixel(0, 0) == 0 &&
             ReadPixel(area.Width - 2, area.Height - 1) == 0xff806040,
             "Updating a dirty region changed unrelated pixels or left stale artwork.");
+        var stripBounds = new Rectangle(area.X, area.Y, 3, 1);
+        using var strip = ArtworkSurface.TryCreate(stripBounds) ?? throw new InvalidOperationException("No strip surface.");
+        var stripTile = new ArtworkTile(stripBounds.Size, Enumerable.Repeat(unchecked((int)0xff806040), 3).ToArray());
+        nint stripBits = (nint)typeof(ArtworkSurface)
+            .GetField("pixels", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(strip)!;
+        uint StripPixel(int x) => (uint)System.Runtime.InteropServices.Marshal.ReadInt32(stripBits, x * 4);
+        Check(strip.DrawStrip(stripTile, [0, 128, 255]) &&
+            StripPixel(0) == 0 && StripPixel(1) == 0x80403020 && StripPixel(2) == 0xff806040,
+            "The local taskbar fade did not scale each column independently.");
+        Check(strip.DrawStrip(stripTile, [128]) && Enumerable.Range(0, 3).All(x => StripPixel(x) == 0x80403020),
+            "The whole taskbar fade did not scale every column equally.");
+        Check(strip.DrawStrip(stripTile, [128, 255, 128]) && StripPixel(1) == 0xff806040,
+            "The cached taskbar failed to update a changed column.");
+        using var nativeBar = new FixtureWindow(new Rectangle(60, 60, 64, 32), Color.SteelBlue);
+        nativeBar.Paint += (_, args) =>
+        {
+            for (int x = 0; x < nativeBar.ClientSize.Width; x++)
+            {
+                using var color = new Pen(Color.FromArgb(60 + x, 90, 160));
+                args.Graphics.DrawLine(color, x, 0, x, 31);
+            }
+        };
+        nativeBar.Show();
+        Application.DoEvents();
+        ArtworkTile? opaque = TaskbarArtwork.Capture(nativeBar.Handle, nativeBar.Size);
+        Check(opaque is not null, "Could not capture the undimmed taskbar fixture.");
+        using var barArtwork = ArtworkSurface.TryCreate(nativeBar.Bounds)
+            ?? throw new InvalidOperationException("No taskbar artwork window.");
+        Check(barArtwork.DrawStrip(opaque!, [128]) && barArtwork.Window.PlaceAfter(-1),
+            "Could not show the cached taskbar over the native fixture.");
+        Check(Native.GetAncestor(Native.WindowFromPoint(new Point(nativeBar.Left + 5, nativeBar.Top + 5)), 2) == nativeBar.Handle,
+            "The cached taskbar window intercepted native input.");
+        barArtwork.Window.Hide();
+        var desktop = new TaskbarDisplay(1, nativeBar.Bounds, nativeBar.Bounds, true);
+        var snap = new TaskbarSnapshot(new(nativeBar.Handle, Environment.ProcessId, 0, 0, 96),
+            nativeBar.Bounds, nativeBar.Bounds, Native.WsExTopmost, 0, [desktop], false);
+        using var cachedBar = new TaskbarArtworkCache(snap);
+        long finish = Environment.TickCount64 + 1800;
+        bool displayed = false;
+        while (Environment.TickCount64 < finish)
+        {
+            displayed = cachedBar.Present([128], Environment.TickCount64, nativeIsOpaque: true);
+            if (displayed && cachedBar.HasArtwork)
+                break;
+            Application.DoEvents();
+            Thread.Sleep(12);
+        }
+        Check(displayed && cachedBar.HasArtwork &&
+            Native.GetAncestor(Native.WindowFromPoint(new Point(nativeBar.Left + 5, nativeBar.Top + 5)), 2) == nativeBar.Handle,
+            "The production taskbar cache did not draw a captured frame while preserving native input.");
+        cachedBar.Hide();
         report.AppendLine("PASS: cached artwork toggle defaults off, persists in both directions, and scales premultiplied pixels.");
         report.AppendLine("PASS: native layered uploads erase departed artwork and retain unchanged pixels.");
+        report.AppendLine("PASS: cached taskbar artwork renders column and whole-bar opacities.");
+        report.AppendLine("PASS: undimmed background capture and native input through the cached taskbar.");
     }
 
     private static void RunArtworkPixels(StringBuilder report)

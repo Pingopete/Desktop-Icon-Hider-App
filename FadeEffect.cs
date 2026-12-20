@@ -30,6 +30,7 @@ internal sealed class FadeEffect : IDisposable
     private Dictionary<Rectangle, Rectangle> layout = [];
     private Magnifier? magnifier;
     private Color background;
+    private Rectangle monitor;
     private nint desktop;
     private WallpaperEngineLayer? live;
     private Rectangle bandBounds;
@@ -84,6 +85,7 @@ internal sealed class FadeEffect : IDisposable
             Dispose();
 
         desktop = items.Desktop;
+        monitor = items.Monitor;
         background = items.Background;
         live = items.Live;
         int pad = (int)Math.Ceiling(3 * scale);
@@ -145,7 +147,7 @@ internal sealed class FadeEffect : IDisposable
             return Fail("Explorer or Wallpaper Engine window changed");
 
         long sampleTiming = StartTiming();
-        Point? exposed = pointer is Point point && scope.Contains(point) && IsOverDesktop(point) ? point : null;
+        Point? exposed = pointer is Point point && AllowsFadePointer(scope, point) ? point : null;
         RecordTiming("desktop hit test", sampleTiming);
         overDesktop = exposed.HasValue;
 
@@ -270,6 +272,9 @@ internal sealed class FadeEffect : IDisposable
 
     internal bool IsExposedDesktop(Rectangle scope, Point point) => scope.Contains(point) && IsOverDesktop(point);
 
+    internal bool AllowsFadePointer(Rectangle scope, Point point) => IsExposedDesktop(scope, point) ||
+        (monitor.Contains(point) && ShellCoverage.IsOverPrimaryTaskbar(point));
+
     internal bool IsExposedBackground(Rectangle scope, Point point) =>
         IsExposedDesktop(scope, point) && !layout.Values.Any(item => item.Contains(point));
 
@@ -374,7 +379,7 @@ internal sealed class FadeEffect : IDisposable
         // cursor coordinate is stored in the compositor or replayed.
         if (latest is not null)
         {
-            pointer = latest() is Point point && scope.Contains(point) && IsOverDesktop(point) ? point : null;
+            pointer = latest() is Point point && AllowsFadePointer(scope, point) ? point : null;
             overDesktop = pointer.HasValue;
         }
 

@@ -93,7 +93,7 @@ internal sealed class SettingsForm : Form
         content.Controls.Add(idleValue);
         var cacheArtwork = new CheckBox
         {
-            Text = "Cache icon artwork (experimental)",
+            Text = "Cache icon and taskbar artwork (experimental)",
             AutoSize = true,
             Checked = preferences.CacheIconArtwork,
             Margin = new Padding(3, 12, 3, 3)

@@ -4,6 +4,12 @@ namespace DesktopIconHider;
 
 internal static class ShellCoverage
 {
+    internal static bool IsOverPrimaryTaskbar(Point point)
+    {
+        nint root = Native.GetAncestor(Native.WindowFromPoint(point), 2);
+        return root != 0 && root == Native.FindWindowEx(0, 0, "Shell_TrayWnd", null);
+    }
+
     internal static bool ForegroundOccludesPoint(nint foreground, Point point, nint desktop)
     {
         if (IsShellFrame(foreground) || !Native.TryGetVisibleFrame(foreground, out Rectangle frame) || !frame.Contains(point))

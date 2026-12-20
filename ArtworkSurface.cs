@@ -9,6 +9,8 @@ internal sealed unsafe class ArtworkSurface : IDisposable
     internal readonly record struct Frame(ArtworkTile Tile, byte Opacity);
     private readonly Dictionary<Rectangle, Frame> shown = [];
     private readonly Rectangle bounds;
+    private ArtworkTile? stripTile;
+    private byte[] stripOpacity = [];
     private nint dc, bitmap, originalBitmap, pixels;
     internal IconCover Window { get; }
 
@@ -85,6 +87,42 @@ internal sealed unsafe class ArtworkSurface : IDisposable
         shown.Clear();
         foreach (var (area, frame) in next)
             shown.Add(area, frame);
+        return true;
+    }
+
+    internal bool DrawStrip(ArtworkTile tile, ReadOnlySpan<byte> opacity)
+    {
+        if (tile.Size != bounds.Size || (opacity.Length != 1 && opacity.Length != bounds.Width))
+            return false;
+        int left = 0, right = bounds.Width;
+        if (ReferenceEquals(tile, stripTile) && stripOpacity.Length == opacity.Length)
+        {
+            if (opacity.SequenceEqual(stripOpacity))
+                return true;
+            if (opacity.Length > 1)
+            {
+                while (opacity[left] == stripOpacity[left])
+                    left++;
+                while (opacity[right - 1] == stripOpacity[right - 1])
+                    right--;
+            }
+        }
+        var buffer = new Span<int>((void*)pixels, tile.Pixels.Length);
+        for (int y = 0; y < bounds.Height; y++)
+        {
+            int start = y * bounds.Width;
+            if (opacity.Length == 1 && opacity[0] == 255)
+                tile.Pixels.AsSpan(start, bounds.Width).CopyTo(buffer.Slice(start, bounds.Width));
+            else
+                for (int x = left; x < right; x++)
+                    buffer[start + x] = ArtworkBitmap.ScalePixel(tile.Pixels[start + x], opacity.Length == 1 ? opacity[0] : opacity[x]);
+        }
+        if (!Present(Rectangle.FromLTRB(left, 0, right, bounds.Height)))
+            return false;
+        stripTile = tile;
+        if (stripOpacity.Length != opacity.Length)
+            stripOpacity = new byte[opacity.Length];
+        opacity.CopyTo(stripOpacity);
         return true;
     }
 

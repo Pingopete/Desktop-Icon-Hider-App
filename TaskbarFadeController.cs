@@ -16,6 +16,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private byte alpha = 255;
     private FadePreferences preferences = new(1);
     private TaskbarGradient? gradient;
+    private TaskbarArtworkCache? cachedArtwork;
     private readonly TaskbarFadeMap map = new();
 
     internal void Configure(FadePreferences value)
@@ -23,6 +24,11 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         if (preferences != value)
             map.Reset();
         preferences = value;
+        if (!preferences.CacheIconArtwork)
+        {
+            cachedArtwork?.Dispose();
+            cachedArtwork = null;
+        }
         if (!preferences.LocalTaskbarFade)
         {
             gradient?.Dispose();
@@ -43,11 +49,14 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             bool covered = coverage.IsCovered(snapshot.Primary.Bounds, foreground, Environment.TickCount64);
             Point? pointer = Native.GetCursorPos(out Point position) ? position : null;
             bool overApp = pointer.HasValue && NativeTaskbar.PointerOverApp(snapshot, position, foreground);
-            return new(pointer, NativeTaskbar.HoldVisible(snapshot.Window, foreground), covered, overApp);
+            bool taskbarClick = pointer is Point point && snapshot.Dock.Contains(point) &&
+                (Native.GetAsyncKeyState(1) < 0 || Native.GetAsyncKeyState(2) < 0) && ShellCoverage.IsOverPrimaryTaskbar(point);
+            return new(pointer, taskbarClick || NativeTaskbar.HoldVisible(snapshot.Window, foreground), covered, overApp);
         };
     }
 
     internal bool Active => lease is not null || Suspended;
+    internal bool HasCachedArtwork => cachedArtwork?.HasArtwork == true;
     internal bool Suspended => suspended is not null;
     internal event Action<string>? Stopped;
     internal event Action? SuspensionChanged;
@@ -187,6 +196,30 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         // Hide the native bar before removing the masks over it.
         if (target == 0 && !ApplyOpacity(0))
             return;
+        if (input.Hold && target != 0)
+        {
+            if (ApplyOpacity(target))
+            {
+                cachedArtwork?.Hide();
+                gradient?.Hide();
+            }
+            return;
+        }
+        if (preferences.CacheIconArtwork && shell is NativeTaskbar && target != 0 && !input.Hold && !input.Fullscreen)
+        {
+            cachedArtwork ??= new TaskbarArtworkCache(original);
+            if (cachedArtwork.Present(map.Brightness, now, alpha == 255))
+            {
+                // A stable live-background layer covers the native bar. It
+                // remains fully opaque so PrintWindow can refresh its art.
+                ApplyOpacity(255);
+                gradient?.Dispose();
+                gradient = null;
+                return;
+            }
+        }
+        if (target == 0)
+            cachedArtwork?.Hide();
         if (preferences.LocalTaskbarFade && shell is NativeTaskbar && !input.Fullscreen)
             gradient ??= new TaskbarGradient(original);
         if (gradient is not null)
@@ -201,7 +234,8 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             if (local && !gradient.Ready && input.Pointer?.Y < original.Dock.Top)
                 target = 0;
         }
-        ApplyOpacity(target);
+        if (ApplyOpacity(target))
+            cachedArtwork?.Hide();
     }
 
     private bool ApplyOpacity(byte target)
@@ -260,6 +294,8 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private string? Release(bool suspend = false)
     {
         map.Reset();
+        cachedArtwork?.Dispose();
+        cachedArtwork = null;
         if (suspend)
             gradient?.Hide();
         else

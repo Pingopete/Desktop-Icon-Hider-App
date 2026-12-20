@@ -8,9 +8,12 @@
     <DefineConstants Condition="'$(EnableNativeTaskbarFade)' == 'true'">$(DefineConstants);NATIVE_TASKBAR_FADE</DefineConstants>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Version>0.3.0</Version>
+    <AssemblyTitle>Desktop Icon Hider</AssemblyTitle>
+    <Product>Desktop Icon Hider</Product>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
-    <Compile Remove="NativeTaskbar.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarLease.cs;TaskbarWatchdog.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
+    <Compile Remove="NativeTaskbar.cs;TaskbarArtwork.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarLease.cs;TaskbarWatchdog.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
   </ItemGroup>
 </Project>
