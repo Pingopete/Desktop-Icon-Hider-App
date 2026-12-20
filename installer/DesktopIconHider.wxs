@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Desktop Icon Hider"
+           Manufacturer="Desktop Icon Hider"
+           Version="$(var.Version)"
+           UpgradeCode="31203541-1316-4fe9-bb43-51a326d81e4b"
+           Scope="perUser"
+           InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Desktop Icon Hider is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Launch Condition="Installed OR VersionNT64" Message="Desktop Icon Hider requires 64-bit Windows." />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Desktop Icon Hider" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Component Id="AppFiles" Directory="INSTALLFOLDER" Guid="27053367-ceb9-4121-9a45-2dbabe53251f" Bitness="always64">
+      <File Id="AppExe" Source="$(var.AppSource)\DesktopIconHider.exe" />
+      <File Id="AppDll" Source="$(var.AppSource)\DesktopIconHider.dll" />
+      <File Id="AppDeps" Source="$(var.AppSource)\DesktopIconHider.deps.json" />
+      <File Id="AppRuntime" Source="$(var.AppSource)\DesktopIconHider.runtimeconfig.json" />
+      <RegistryValue Root="HKCU" Key="Software\DesktopIconHider" Name="InstallLocation"
+                     Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Desktop Icon Hider"
+                Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+    </Component>
+
+    <Component Id="StartupEntry" Directory="INSTALLFOLDER" Guid="9c211853-cec6-4489-a173-bf5c62d2c0c4" Bitness="always64">
+      <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="Desktop Icon Hider" Type="string" Value="&quot;[#AppExe]&quot;" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="InstallApp" Title="Desktop Icon Hider" Level="1">
+      <ComponentRef Id="AppFiles" />
+      <ComponentRef Id="StartupEntry" />
+    </Feature>
+  </Package>
+</Wix>

@@ -4,7 +4,9 @@ A Windows 10 tray utility that fades native desktop icons individually on the pr
 
 ## Run
 
-Exit any previous Desktop Icon Hider instance from its tray menu. Extract all four files into one folder and run DesktopIconHider.exe with the .NET 8 Desktop Runtime installed.
+For an installed copy, exit any existing tray instance and open the [Windows installer](installer/DesktopIconHider-0.3.0-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. Windows manages the startup switch. The app requires the .NET 8 Desktop Runtime for x64.
+
+For the portable build, extract all four files into one folder and run DesktopIconHider.exe.
 
 Double-click the tray icon or choose **Settings**:
 
@@ -12,7 +14,7 @@ Double-click the tray icon or choose **Settings**:
 - **Fully visible distance** sets how close an icon needs to be to become fully visible. At zero the prior automatic near-pointer reach is used. Raising it moves that boundary outward inside the same outer radius.
 - **Fade-out tail** defaults to 0.5 seconds for a new profile. Choose **Off** for position-only fading or set a tail of up to 2 seconds.
 - **Idle fade** dims nearby icons after the pointer rests for 2 seconds. Set the fade duration from 0.1 to 10 seconds, or choose **Off** at zero. The default is 3 seconds. Moving the pointer restores normal proximity fading immediately.
-- **Cache icon artwork (experimental)** loads icon graphics in the background and fades their cached pixels over the live wallpaper. It starts off. Unavailable artwork and overlapping icons use the normal fade. Explorer handles clicks, selected icons, dragging, and renaming. Cached labels are redrawn and can look slightly different from Explorer's.
+- **Cache icon and taskbar artwork (experimental)** loads icon graphics and taskbar snapshots in the background. Both taskbar modes fade the cached pixels while Windows receives clicks. Explorer takes over during ordinary taskbar interaction, icon selection, dragging, or renaming. Cache misses use the normal fade. The experiment starts off, and cached icon labels can look slightly different from Explorer's.
 
 Settings are saved per Windows user. Existing saved radius and tail values take precedence. When loading the original two-distance settings, the app converts the previous outer distance to a radius multiplier.
 
@@ -36,6 +38,8 @@ The **Taskbar** menu remembers your choice across launches. Older profiles keep 
 
 Both fade modes share **Fade radius**, **Fully visible distance**, **Fade-out tail** and **Idle fade** with the icons. Hovering an app hides the taskbar immediately and clears the tail. Touch the bottom edge of the primary display to open the taskbar over a maximized window. The app reuses the fade curve and regions while Windows draws the buttons, clock and notifications. For a single session run `DesktopIconHider.exe --fade-taskbar` with the previous instance closed.
 
+Near-pointer icon fading continues when the pointer is over the primary taskbar.
+
 The local gradient prepares its layers in the background when it first activates. During preparation you can move directly onto the bar to access it. The prepared layers stay hidden and idle in fullscreen so the fade can resume quickly afterward.
 
 With Windows auto-hide on, the app leaves it on to keep the original desktop grid and maximized work area. It controls the position and opacity of the native bar while active. A fullscreen or borderless app covering the primary desktop temporarily returns the bar to Windows. Showing the desktop with Win+D lets the fade resume once Explorer's taskbar settles. Disabling the option or exiting restores the native bar.
@@ -43,6 +47,8 @@ With Windows auto-hide on, the app leaves it on to keep the original desktop gri
 ## Local checks
 
 Build with the .NET 8 SDK on Windows. To include the taskbar controls, use `dotnet build DesktopIconHider.csproj -c Release -p:EnableNativeTaskbarFade=true`.
+
+From PowerShell, run `installer/Build-Installer.ps1 -AppSource <build folder> -OutputPath <msi path>` to package the four framework-dependent build files with WiX. The verification script checks the Start menu and startup entries and extracts the payload to a temporary project directory.
 
 Build the project under tests/DesktopIconHider.Integration. Pass --checks, --fixture, --gradients, --crowded, --idle, --edge, --flicker, --tail-drag, --wide-owned, --latency, --latency-tail, --perf, or --live, followed by a report path. The checks cover settings, timing, visual fade behavior, startup, input state, and the maximum-radius geometry. Desktop fixtures use temporary owned windows on the primary display and record numeric results only.
 
