@@ -1,0 +1,145 @@
+using System.Runtime.InteropServices;
+
+namespace DesktopIconHider;
+
+// One input-transparent layered window holds the cached artwork. Only changed
+// pixels are submitted. The live wallpaper and native icons remain separate.
+internal sealed unsafe class ArtworkSurface : IDisposable
+{
+    internal readonly record struct Frame(ArtworkTile Tile, byte Opacity);
+    private readonly Dictionary<Rectangle, Frame> shown = [];
+    private readonly Rectangle bounds;
+    private nint dc, bitmap, originalBitmap, pixels;
+    internal IconCover Window { get; }
+
+    private ArtworkSurface(Rectangle bounds)
+    {
+        this.bounds = bounds;
+        Window = new IconCover(bounds, Color.Empty);
+    }
+
+    internal static ArtworkSurface? TryCreate(Rectangle bounds)
+    {
+        if (bounds.IsEmpty || (long)bounds.Width * bounds.Height > 24_000_000)
+            return null;
+        var surface = new ArtworkSurface(bounds);
+        try
+        {
+            surface.dc = ArtworkBitmap.CreateCompatibleDC(0);
+            if (surface.dc == 0)
+                return null;
+            surface.bitmap = ArtworkBitmap.CreateDIBSection(surface.dc, ArtworkBitmap.BitmapInfo.For(bounds.Size), 0,
+                out surface.pixels, 0, 0);
+            if (surface.bitmap == 0 || surface.pixels == 0)
+                return null;
+            surface.originalBitmap = ArtworkBitmap.SelectObject(surface.dc, surface.bitmap);
+            if (surface.originalBitmap is 0 or -1)
+                return null;
+            new Span<int>((void*)surface.pixels, bounds.Width * bounds.Height).Clear();
+            if (!surface.Present(new Rectangle(Point.Empty, bounds.Size)))
+                return null;
+            var ready = surface;
+            surface = null!;
+            return ready;
+        }
+        finally { surface?.Dispose(); }
+    }
+
+    internal bool Draw(IReadOnlyDictionary<Rectangle, Frame> next)
+    {
+        Rectangle dirty = Rectangle.Empty;
+        void Include(Rectangle area) => dirty = dirty.IsEmpty ? area : Rectangle.Union(dirty, area);
+        foreach (var (area, prior) in shown)
+            if (!next.TryGetValue(area, out Frame frame) || frame != prior)
+                Include(area);
+        foreach (var (area, frame) in next)
+            if (!shown.TryGetValue(area, out Frame prior) || frame != prior)
+                Include(area);
+        if (dirty.IsEmpty)
+            return true;
+
+        var buffer = new Span<int>((void*)pixels, bounds.Width * bounds.Height);
+        dirty.Offset(-bounds.X, -bounds.Y);
+        for (int y = dirty.Top; y < dirty.Bottom; y++)
+            buffer.Slice(y * bounds.Width + dirty.X, dirty.Width).Clear();
+        foreach (var (area, frame) in next)
+        {
+            var relative = area;
+            relative.Offset(-bounds.X, -bounds.Y);
+            Rectangle intersection = Rectangle.Intersect(dirty, relative);
+            if (intersection.Width <= 0 || intersection.Height <= 0)
+                continue;
+            for (int y = intersection.Top; y < intersection.Bottom; y++)
+            {
+                int from = (y - relative.Y) * relative.Width + intersection.X - relative.X;
+                int to = y * bounds.Width + intersection.X;
+                if (frame.Opacity == 255)
+                    frame.Tile.Pixels.AsSpan(from, intersection.Width).CopyTo(buffer.Slice(to, intersection.Width));
+                else
+                    for (int x = 0; x < intersection.Width; x++)
+                        buffer[to + x] = ArtworkBitmap.ScalePixel(frame.Tile.Pixels[from + x], frame.Opacity);
+            }
+        }
+        if (!Present(dirty))
+            return false;
+        shown.Clear();
+        foreach (var (area, frame) in next)
+            shown.Add(area, frame);
+        return true;
+    }
+
+    private bool Present(Rectangle area)
+    {
+        Point destination = bounds.Location, source = Point.Empty;
+        Size size = bounds.Size;
+        Native.Rect dirty = Native.Rect.From(area);
+        var blend = new BlendFunction { Alpha = 255, AlphaFormat = 1 };
+        var info = new LayeredWindowInfo
+        {
+            Size = (uint)sizeof(LayeredWindowInfo),
+            Destination = &destination,
+            Dimensions = &size,
+            SourceDc = dc,
+            Source = &source,
+            Blend = &blend,
+            Flags = 2, // ULW_ALPHA
+            Dirty = &dirty
+        };
+        return UpdateLayeredWindowIndirect(Window.Handle, in info);
+    }
+
+    public void Dispose()
+    {
+        Window.Dispose();
+        if (originalBitmap is not 0 and not -1)
+            ArtworkBitmap.SelectObject(dc, originalBitmap);
+        if (bitmap != 0)
+            ArtworkBitmap.DeleteObject(bitmap);
+        if (dc != 0)
+            ArtworkBitmap.DeleteDC(dc);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BlendFunction
+    {
+        internal byte Operation, Flags, Alpha, AlphaFormat;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LayeredWindowInfo
+    {
+        internal uint Size;
+        internal nint DestinationDc;
+        internal Point* Destination;
+        internal Size* Dimensions;
+        internal nint SourceDc;
+        internal Point* Source;
+        internal uint ColorKey;
+        internal BlendFunction* Blend;
+        internal uint Flags;
+        internal Native.Rect* Dirty;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool UpdateLayeredWindowIndirect(nint window, in LayeredWindowInfo info);
+}

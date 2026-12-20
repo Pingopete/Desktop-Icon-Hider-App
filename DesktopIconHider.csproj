@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DefineConstants Condition="'$(EnableNativeTaskbarFade)' == 'true'">$(DefineConstants);NATIVE_TASKBAR_FADE</DefineConstants>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+    <Compile Remove="NativeTaskbar.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarLease.cs;TaskbarWatchdog.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,928 @@
+using System.Diagnostics;
+
+namespace DesktopIconHider;
+
+internal sealed class FadeEffect : IDisposable
+{
+    private sealed class BandWindow(IconCover window)
+    {
+        internal IconCover Window { get; } = window;
+        internal HashSet<Rectangle> Region { get; set; } = [];
+        internal long LastRepaint { get; set; }
+        internal byte Alpha { get; set; }
+        internal bool Activated { get; set; }
+    }
+
+    private readonly Dictionary<Rectangle, IconCover> covers = [];
+    private readonly Dictionary<Rectangle, ArtworkTile> artworkTiles = [];
+    private readonly Dictionary<Rectangle, ArtworkSurface.Frame> artworkFrame = [];
+    private ArtworkSurface? artworkSurface;
+    private Rectangle artworkBounds;
+    private readonly VisibilityTail tail = new();
+    private readonly HashSet<Rectangle> selected = [];
+    private readonly IdleFade idle = new();
+    private byte lastStrength;
+    private readonly Dictionary<Rectangle, byte> displayedTailBands = [];
+    private readonly BandWindow?[] bands = new BandWindow?[FadeBands.Opaque + 1];
+    private readonly HashSet<nint> handles = [];
+    private readonly List<IconCover> stack = [];
+    private readonly List<(nint Window, Rectangle Frame, bool Opaque)> occluders = [];
+    private Dictionary<Rectangle, Rectangle> layout = [];
+    private Magnifier? magnifier;
+    private Color background;
+    private nint desktop;
+    private WallpaperEngineLayer? live;
+    private Rectangle bandBounds;
+    private Point? lastPointer;
+    private FadeRadius lastRadius;
+    private bool placementChecked;
+    private bool layoutChanged;
+    private long filterRefreshAt;
+    private long filterFailedAt;
+    private long filterRetryAt;
+    private long repaintAt;
+    private nint lastAnchor;
+    private long nextWarmup;
+    private long forcedWarmup;
+    private long lastPointerMotion;
+    private Point? warmupPointer;
+    private int partialDemand;
+    private int lastIdleDuration;
+    private int lastTailDuration;
+    private bool blending;
+
+    private readonly Func<nint> foregroundWindow;
+
+    internal FadeEffect(Func<nint>? foregroundWindow = null)
+    {
+        this.foregroundWindow = foregroundWindow ?? Native.GetForegroundWindow;
+    }
+
+    internal int Count => layout.Count;
+    internal int CachedArtworkCount => artworkTiles.Count;
+    internal string? Failure { get; private set; }
+    internal Action<string, double>? Timing { get; set; }
+    internal Func<IconCover, nint[], bool>? ApplyFilter { get; set; }
+    internal bool RetryingWallpaperFilter => filterRetryAt != 0;
+
+    private long StartTiming() => Timing is null ? 0 : Stopwatch.GetTimestamp();
+    private void RecordTiming(string phase, long start)
+    {
+        if (start != 0)
+            Timing?.Invoke(phase, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+    }
+
+    private bool Fail(string stage)
+    {
+        Failure = stage;
+        return false;
+    }
+
+    internal bool Update(DesktopItems items, Rectangle scope, double scale)
+    {
+        if (desktop != items.Desktop || background != items.Background || live != items.Live)
+            Dispose();
+
+        desktop = items.Desktop;
+        background = items.Background;
+        live = items.Live;
+        int pad = (int)Math.Ceiling(3 * scale);
+        var next = new Dictionary<Rectangle, Rectangle>();
+        foreach (Rectangle item in items.Items)
+        {
+            if (scope.Contains(item))
+                next.TryAdd(Rectangle.Intersect(scope, Rectangle.Inflate(item, pad, pad)), item);
+        }
+        if (next.Count == layout.Count && next.All(entry => layout.TryGetValue(entry.Key, out Rectangle original) && original == entry.Value))
+            return true;
+
+        tail.Clear();
+        displayedTailBands.Clear();
+        layout = next;
+        layoutChanged = true;
+        if (live is not null)
+        {
+            Rectangle bounds = layout.Count == 0 ? Rectangle.Empty : layout.Keys.Aggregate(Rectangle.Union);
+            if (bandBounds != bounds && (bounds.IsEmpty || !scope.Contains(bandBounds) || !bandBounds.Contains(bounds)))
+            {
+                ClearBands();
+                bandBounds = bounds;
+            }
+            return true;
+        }
+
+        foreach (Rectangle bounds in covers.Keys.Where(bounds => !next.ContainsKey(bounds)).ToArray())
+        {
+            covers[bounds].Dispose();
+            covers.Remove(bounds);
+            placementChecked = false;
+        }
+        foreach (Rectangle bounds in next.Keys)
+        {
+            if (!covers.ContainsKey(bounds))
+            {
+                covers.Add(bounds, new IconCover(bounds, background));
+                placementChecked = false;
+            }
+        }
+        return true;
+    }
+
+    internal bool Apply(Rectangle scope, Point? pointer, out bool overDesktop, FadeRadius radius,
+        int tailMilliseconds = 0, Func<Point?>? latest = null, int idleFadeMilliseconds = 0)
+    {
+        overDesktop = false;
+        Failure = null;
+        if (tailMilliseconds == 0 && (tail.HasHistory || (idleFadeMilliseconds == 0 && displayedTailBands.Count != 0)))
+        {
+            tail.Clear();
+            displayedTailBands.Clear();
+            layoutChanged = true;
+        }
+        if (layout.Count == 0)
+            return true;
+        if (!Native.IsWindowVisible(desktop) || (live is not null && !live.StillAvailable()))
+            return Fail("Explorer or Wallpaper Engine window changed");
+
+        long sampleTiming = StartTiming();
+        Point? exposed = pointer is Point point && scope.Contains(point) && IsOverDesktop(point) ? point : null;
+        RecordTiming("desktop hit test", sampleTiming);
+        overDesktop = exposed.HasValue;
+
+        long now = Environment.TickCount64;
+        if (live is not null)
+            return ApplyLive(scope, exposed, radius, tailMilliseconds, idleFadeMilliseconds, now, latest, out overDesktop);
+
+        if (!Arrange(covers.Values))
+            return false;
+        byte strength = idle.Sample(exposed, idleFadeMilliseconds, now);
+        if (tailMilliseconds == 0 && !layoutChanged && exposed == lastPointer && radius == lastRadius && strength == lastStrength)
+            return true;
+
+        layoutChanged = false;
+        lastPointer = exposed;
+        lastRadius = radius;
+        lastStrength = strength;
+        artworkFrame.Clear();
+        foreach ((Rectangle bounds, Rectangle item) in layout)
+        {
+            byte opacity = GetCoverOpacity(bounds, item, exposed, radius, tailMilliseconds, now, strength, out _);
+            if (UseCachedArtwork(item, opacity))
+                opacity = 255;
+            if (!covers[bounds].SetOpacity(opacity))
+                return false;
+        }
+        DrawArtwork();
+        return true;
+    }
+
+    internal void SetSelection(IReadOnlySet<Rectangle> selection)
+    {
+        if (selected.SetEquals(selection))
+            return;
+        selected.Clear();
+        selected.UnionWith(selection);
+        layoutChanged = true;
+    }
+
+    internal void SetArtwork(IReadOnlyDictionary<Rectangle, ArtworkTile>? tiles)
+    {
+        var planned = new Dictionary<Rectangle, ArtworkTile>();
+        if (tiles is not null)
+        {
+            foreach (Rectangle item in layout.Values)
+            {
+                // Keep overlapping native icons on the normal path. An
+                // opaque background for one must not erase part of another.
+                if (tiles.TryGetValue(item, out ArtworkTile? tile) && tile.Size == item.Size &&
+                    !layout.Values.Any(other => other != item && other.IntersectsWith(item)))
+                    planned.Add(item, tile);
+            }
+        }
+        if (planned.Count == artworkTiles.Count && planned.All(p =>
+            artworkTiles.TryGetValue(p.Key, out ArtworkTile? old) && old == p.Value))
+            return;
+        Rectangle bounds = planned.Count == 0 ? Rectangle.Empty : planned.Keys.Aggregate(Rectangle.Union);
+        if (bounds != artworkBounds)
+        {
+            RemoveArtwork();
+            if (!bounds.IsEmpty)
+                artworkSurface = ArtworkSurface.TryCreate(bounds);
+            if (artworkSurface is null)
+                return;
+            artworkBounds = bounds;
+        }
+        artworkTiles.Clear();
+        foreach (var (item, tile) in planned)
+            artworkTiles.Add(item, tile);
+        layoutChanged = true;
+    }
+
+    private void RemoveArtwork()
+    {
+        artworkSurface?.Dispose();
+        artworkSurface = null;
+        artworkBounds = Rectangle.Empty;
+        artworkTiles.Clear();
+        artworkFrame.Clear();
+        placementChecked = false;
+        filterRefreshAt = 0;
+        layoutChanged = true;
+    }
+
+    private bool UseCachedArtwork(Rectangle item, byte coverOpacity)
+    {
+        if (selected.Contains(item) || !artworkTiles.TryGetValue(item, out ArtworkTile? tile))
+            return false;
+        if (coverOpacity != 255)
+            artworkFrame[item] = new(tile, (byte)(255 - coverOpacity));
+        return true;
+    }
+
+    private bool DrawArtwork()
+    {
+        if (artworkSurface?.Draw(artworkFrame) == false)
+        {
+            RemoveArtwork();
+            return false;
+        }
+        return true;
+    }
+
+    private byte GetCoverOpacity(Rectangle bounds, Rectangle item, Point? pointer, FadeRadius radius, int duration, long now,
+        byte strength, out bool releasing)
+    {
+        if (selected.Contains(item))
+        {
+            tail.Remove(bounds);
+            displayedTailBands.Remove(bounds);
+            releasing = false;
+            return 0;
+        }
+        byte brightness = pointer is Point point ? (byte)(255 - radius.CoverOpacity(item, point)) : (byte)0;
+        byte target = FadeRadius.WithStrength(brightness, strength);
+        // Idle dimming has its own deadline. Keep only the dimmed brightness
+        // in the movement history so waking up cannot revive a departed icon.
+        byte shown = duration == 0 ? target : tail.Sample(bounds, target, duration, now, allowTail: strength == 255);
+        releasing = strength < 255 || shown > target;
+        return (byte)(255 - shown);
+    }
+
+    internal bool IsExposedDesktop(Rectangle scope, Point point) => scope.Contains(point) && IsOverDesktop(point);
+
+    internal bool IsExposedBackground(Rectangle scope, Point point) =>
+        IsExposedDesktop(scope, point) && !layout.Values.Any(item => item.Contains(point));
+
+    internal bool SuspendForSelection()
+    {
+        idle.Reset();
+        tail.Clear();
+        displayedTailBands.Clear();
+        layoutChanged = true;
+        artworkFrame.Clear();
+        DrawArtwork();
+        foreach (IconCover cover in covers.Values)
+        {
+            if (!cover.SetOpacity(0))
+                return false;
+        }
+        foreach (BandWindow band in bands.OfType<BandWindow>())
+        {
+            if (!band.Window.SetOpacity(0))
+                return false;
+            band.Region.Clear();
+            band.Window.InvalidateLiveFrame();
+        }
+        return true;
+    }
+
+    private bool ApplyLive(Rectangle scope, Point? pointer, FadeRadius radius, int duration, int idleDuration, long frameTime,
+        Func<Point?>? latest, out bool overDesktop)
+    {
+        overDesktop = pointer.HasValue;
+        if (magnifier is null)
+        {
+            magnifier = new Magnifier();
+            if (!magnifier.Initialize())
+                return Fail("Magnification initialization");
+        }
+
+        if (!EnsureBand(FadeBands.Opaque))
+            return Fail("Opaque band creation");
+
+        if (pointer != warmupPointer)
+        {
+            warmupPointer = pointer;
+            lastPointerMotion = frameTime;
+        }
+
+        bool deferColdSetup = latest is not null;
+        int warming = 0;
+        if (forcedWarmup == 0)
+            forcedWarmup = frameTime + 210;
+        if (!deferColdSetup || frameTime >= nextWarmup &&
+            (!pointer.HasValue || frameTime - lastPointerMotion >= 80 || frameTime >= forcedWarmup))
+        {
+            int capacity = !pointer.HasValue ? (deferColdSetup ? FadeBands.PartialCapacity : Math.Max(1, partialDemand)) : partialDemand;
+            for (int index = 1; index <= capacity; index++)
+            {
+                if (bands[index] is null)
+                {
+                    warming = index;
+                    break;
+                }
+            }
+            if (warming != 0 && !EnsureBand(warming))
+                return Fail("Transition band creation");
+            if (warming != 0)
+            {
+                nextWarmup = Environment.TickCount64 + 55;
+                forcedWarmup = nextWarmup + 145;
+            }
+        }
+
+        bool membershipChanged = !placementChecked;
+        long arrangeTiming = StartTiming();
+        if (!Arrange(bands.OfType<BandWindow>().Select(band => band.Window)))
+            return Fail("Cover z-order");
+
+        RecordTiming("native z-order", arrangeTiming);
+        long now = Environment.TickCount64;
+        long filterTiming = StartTiming();
+        if (RetryingWallpaperFilter && now < filterRetryAt)
+            return true;
+        if (RetryingWallpaperFilter || membershipChanged || now >= filterRefreshAt || OcclusionChanged())
+        {
+            if (!UpdateFilters())
+            {
+                // A popup can disappear while Windows is installing the list.
+                // Keep the committed masks and wallpaper frames until a retry
+                // succeeds. Dropping the covers exposes every icon at once.
+                if (filterFailedAt == 0)
+                    filterFailedAt = now;
+                if (now - filterFailedAt >= 1000)
+                    return Fail("Magnification exclusion filter");
+                filterRetryAt = now + 25;
+                return true;
+            }
+            filterRefreshAt = now + 125;
+            filterFailedAt = filterRetryAt = 0;
+        }
+        RecordTiming("window filters", filterTiming);
+
+        // Refresh the pointer after native setup or filter work. No delayed
+        // cursor coordinate is stored in the compositor or replayed.
+        if (latest is not null)
+        {
+            pointer = latest() is Point point && scope.Contains(point) && IsOverDesktop(point) ? point : null;
+            overDesktop = pointer.HasValue;
+        }
+
+        frameTime = Environment.TickCount64;
+        byte strength = idle.Sample(pointer, idleDuration, frameTime);
+        int opaque = FadeBands.Opaque;
+        BandWindow opaqueBand = bands[opaque]!;
+        // Keep the regions in place on unchanged frames. Wallpaper pixels
+        // still need repainting, even if all of the icons are hidden.
+        if (!layoutChanged && !membershipChanged && warming == 0 && !tail.HasHistory &&
+            pointer == lastPointer && radius == lastRadius && strength == lastStrength &&
+            lastIdleDuration == idleDuration && lastTailDuration == duration &&
+            opaqueBand.Window.LiveReady(frameTime))
+            return RepaintLive(opaqueBand, frameTime, 0, partialDemand, blending);
+
+        long planTiming = StartTiming();
+        var requests = new HashSet<Rectangle>?[256];
+        Span<byte> floors = stackalloc byte[256];
+        floors.Clear();
+        artworkFrame.Clear();
+        bool paintArtwork = opaqueBand.Window.LiveReady(frameTime) && !opaqueBand.Window.FullyOccluded;
+        foreach ((Rectangle bounds, Rectangle item) in layout)
+        {
+            byte opacity = GetCoverOpacity(bounds, item, pointer, radius, duration, frameTime, strength, out bool releasing);
+            if (paintArtwork && UseCachedArtwork(item, opacity))
+            {
+                (requests[255] ??= []).Add(item);
+                continue;
+            }
+            if (releasing && displayedTailBands.TryGetValue(bounds, out byte previous))
+            {
+                opacity = Math.Max(opacity, previous);
+                floors[opacity] = Math.Max(floors[opacity], previous);
+            }
+            (requests[opacity] ??= []).Add(bounds);
+        }
+
+        Span<byte> sorted = stackalloc byte[254];
+        int shades = 0;
+        for (int alpha = 1; alpha < 255; alpha++)
+        {
+            if (requests[alpha] is not null)
+                sorted[shades++] = (byte)alpha;
+        }
+        partialDemand = Math.Min(shades, FadeBands.PartialCapacity);
+        RecordTiming("opacity geometry", planTiming);
+
+        var ready = new List<int>(FadeBands.PartialCapacity);
+        int standby = 0;
+        for (int slot = 1; slot <= FadeBands.PartialCapacity; slot++)
+        {
+            if (bands[slot] is not { } band || !band.Window.LiveReady(frameTime))
+                continue;
+            if (band.Region.Count != 0 || frameTime - band.LastRepaint < 125 ||
+                (blending && shades > 0))
+                ready.Add(slot);
+            else if (standby == 0 || band.LastRepaint > bands[standby]!.LastRepaint)
+                standby = slot;
+        }
+
+        BandWindow? reactivated = null;
+        if (requests[255] is not null && opaqueBand.Region.Count == 0 && !opaqueBand.Window.FullyOccluded &&
+            opaqueBand.Window.LiveReady(frameTime) && !opaqueBand.Activated)
+            reactivated = opaqueBand;
+        else if (standby != 0 && partialDemand > ready.Count && bands[standby] is { } available && !available.Window.FullyOccluded)
+        {
+            reactivated = available;
+            ready.Add(standby);
+        }
+
+        if (reactivated is not null)
+        {
+            if (!Refresh(reactivated.Window, renewSource: true))
+                return Fail("Wallpaper reactivation");
+            reactivated.LastRepaint = Environment.TickCount64;
+            reactivated.Activated = true;
+        }
+
+        int readyCount = ready.Count;
+        var desired = new HashSet<Rectangle>?[FadeBands.Opaque + 1];
+        Span<byte> opacityBySlot = stackalloc byte[FadeBands.Opaque + 1];
+        opacityBySlot.Clear();
+        desired[opaque] = requests[255];
+        opacityBySlot[opaque] = 255;
+        // Avoid switching all visible icons between two ways of compositing
+        // when one icon repeatedly crosses the capacity boundary.
+        bool blend = (shades > FadeBands.PartialCapacity || (blending && shades > 0)) &&
+            readyCount == FadeBands.PartialCapacity;
+        if (blend)
+        {
+            for (int slot = 1; slot <= FadeBands.PartialCapacity; slot++)
+                opacityBySlot[slot] = FadeBands.Layers[slot - 1];
+            foreach (byte opacity in sorted[..shades])
+            {
+                int mask = FadeBands.ForOpacity(opacity).Mask;
+                for (int slot = 1; mask != 0; slot++, mask >>= 1)
+                {
+                    if ((mask & 1) != 0)
+                        (desired[slot] ??= []).UnionWith(requests[opacity]!);
+                }
+            }
+        }
+        else if (readyCount > 0 && shades > 0)
+        {
+            Span<byte> palette = stackalloc byte[256];
+            FadeBands.Group(sorted[..shades], floors, readyCount, palette);
+            // Lease the faint slots first so the middle cannot displace a
+            // cover already at the right end of the opacity range.
+            int firstFaint = 0;
+            while (firstFaint < shades && palette[sorted[firstFaint]] < FadeBands.Faint)
+                firstFaint++;
+            AssignGroups(sorted[firstFaint..shades], palette, requests, ready, desired, opacityBySlot);
+            AssignGroups(sorted[..firstFaint], palette, requests, ready, desired, opacityBySlot);
+        }
+        else if (shades > 0)
+        {
+            desired[opaque] ??= [];
+            for (int index = 0; index < shades; index++)
+            {
+                foreach (Rectangle tile in requests[sorted[index]]!)
+                {
+                    if (!displayedTailBands.TryGetValue(tile, out byte previous) || previous != 0)
+                        desired[opaque]!.Add(tile);
+                }
+            }
+        }
+
+        if (!opaqueBand.Window.LiveReady(frameTime))
+            desired[opaque] = null;
+
+        long commitTiming = StartTiming();
+        if (!ApplyRegions(desired, opacityBySlot, blend && blending))
+            return Fail("Cover region or opacity");
+        bool artworkDrawn = DrawArtwork();
+        blending = blend;
+        RecordTiming("region commit", commitTiming);
+
+        if (duration > 0 || idleDuration > 0)
+        {
+            if (requests[0] is { } clear)
+            {
+                foreach (Rectangle tile in clear)
+                    displayedTailBands[tile] = 0;
+            }
+            if (blend)
+            {
+                foreach (byte opacity in sorted[..shades])
+                {
+                    byte actual = FadeBands.ForOpacity(opacity).Opacity;
+                    foreach (Rectangle tile in requests[opacity]!)
+                        displayedTailBands[tile] = actual;
+                }
+            }
+            for (int slot = blend ? opaque : 1; slot <= opaque; slot++)
+            {
+                if (desired[slot] is not { } tiles)
+                    continue;
+                foreach (Rectangle tile in tiles)
+                {
+                    if (slot == opaque)
+                        displayedTailBands.Remove(tile);
+                    else
+                        displayedTailBands[tile] = opacityBySlot[slot];
+                }
+            }
+        }
+
+        // Repaint the strongest layers more often. They contribute most of
+        // the visible wallpaper, while a weak correction can reuse its frame.
+        if (reactivated is not null)
+        {
+            layoutChanged = true;
+            return true;
+        }
+
+        layoutChanged = !artworkDrawn || readyCount < partialDemand || !opaqueBand.Window.LiveReady(frameTime);
+        lastPointer = pointer;
+        lastRadius = radius;
+        lastStrength = strength;
+        lastIdleDuration = idleDuration;
+        lastTailDuration = duration;
+        return RepaintLive(opaqueBand, frameTime, warming, readyCount, blend);
+    }
+
+    private bool RepaintLive(BandWindow opaqueBand, long frameTime, int warming, int readyCount, bool blend)
+    {
+        BandWindow? refresh = null;
+        if (opaqueBand.Window.NeedsLiveFrame && !opaqueBand.Window.FullyOccluded)
+            refresh = opaqueBand;
+        else if (warming != 0 && bands[warming] is { } created && !created.Window.FullyOccluded)
+            refresh = created;
+        else
+        {
+            foreach (BandWindow band in bands.OfType<BandWindow>())
+            {
+                if (band.Window.FullyOccluded || (band.Region.Count == 0 && band != opaqueBand &&
+                    (!band.Window.NeedsLiveFrame || partialDemand <= readyCount)))
+                    continue;
+                int refreshDelay = blend && band.Alpha < 64 ? 115 : 35;
+                if (!band.Window.NeedsLiveFrame && (frameTime < repaintAt || frameTime - band.LastRepaint < refreshDelay))
+                    continue;
+                if (refresh is null || band.LastRepaint + refreshDelay <
+                    refresh.LastRepaint + (blend && refresh.Alpha < 64 ? 115 : 35))
+                    refresh = band;
+            }
+        }
+        if (refresh is not null)
+        {
+            if (!Refresh(refresh.Window, refresh.Window.NeedsLiveFrame && refresh.LastRepaint != 0))
+                return Fail("Wallpaper repaint");
+            refresh.LastRepaint = Environment.TickCount64;
+            repaintAt = refresh.LastRepaint + (blend ? 7 : 11);
+        }
+        return true;
+    }
+
+    private void AssignGroups(ReadOnlySpan<byte> targets, ReadOnlySpan<byte> palette,
+        HashSet<Rectangle>?[] requests, List<int> ready, HashSet<Rectangle>?[] desired, Span<byte> opacityBySlot)
+    {
+        int start = 0;
+        while (start < targets.Length)
+        {
+            byte alpha = palette[targets[start]];
+            HashSet<Rectangle> tiles = requests[targets[start++]]!;
+            while (start < targets.Length && palette[targets[start]] == alpha)
+                tiles.UnionWith(requests[targets[start++]]!);
+            int slot = TakeSlot(ready, tiles, alpha);
+            desired[slot] = tiles;
+            opacityBySlot[slot] = alpha;
+        }
+    }
+
+    private int TakeSlot(List<int> ready, HashSet<Rectangle> tiles, byte alpha)
+    {
+        int selected = 0;
+        int bestCompatibility = -1;
+        int bestOverlap = -1;
+        int bestDifference = int.MaxValue;
+        for (int candidate = 0; candidate < ready.Count; candidate++)
+        {
+            BandWindow band = bands[ready[candidate]]!;
+            int overlap = 0;
+            foreach (Rectangle tile in tiles)
+                if (band.Region.Contains(tile))
+                    overlap++;
+            int difference = Math.Abs(band.Alpha - alpha);
+            // Allocate faint destinations first and keep them on covers that
+            // were already faint or empty. A new faint tile must not briefly
+            // inherit a visibly brighter region during a handoff.
+            int compatibility = alpha < FadeBands.Faint || band.Region.Count == 0 || band.Alpha >= FadeBands.Faint ? 1 : 0;
+            if (compatibility > bestCompatibility || compatibility == bestCompatibility &&
+                (overlap > bestOverlap || overlap == bestOverlap && difference < bestDifference))
+            {
+                selected = candidate;
+                bestCompatibility = compatibility;
+                bestOverlap = overlap;
+                bestDifference = difference;
+            }
+        }
+        int slot = ready[selected];
+        ready.RemoveAt(selected);
+        return slot;
+    }
+
+    private bool Refresh(IconCover cover, bool renewSource = false)
+    {
+        long start = StartTiming();
+        bool result = cover.RefreshMagnifier(renewSource);
+        RecordTiming("magnifier refresh", start);
+        return result;
+    }
+
+    private bool EnsureBand(int index)
+    {
+        if (bands[index] is not null)
+            return true;
+
+        long start = StartTiming();
+        var window = new IconCover(bandBounds, Color.Empty);
+        if (!window.CreateMagnifier())
+        {
+            window.Dispose();
+            return false;
+        }
+        RecordTiming("band setup", start);
+        bands[index] = new BandWindow(window);
+        placementChecked = false;
+        return true;
+    }
+
+    private bool ApplyRegions(HashSet<Rectangle>?[] desired, ReadOnlySpan<byte> opacityBySlot, bool fixedLayers)
+    {
+        // Place every destination before retiring an old region. An icon moving
+        // between bands always has either its old cover or a ready replacement.
+        for (int index = 1; index <= FadeBands.Opaque; index++)
+        {
+            // Small corrections keep their fixed weight. Commit those masks
+            // once in the final pass, after the backing layers are in place.
+            if ((fixedLayers && opacityBySlot[index] < 64) ||
+                bands[index] is not { } band || desired[index] is not { } tiles ||
+                tiles.IsSubsetOf(band.Region))
+                continue;
+            var combined = new HashSet<Rectangle>(band.Region);
+            combined.UnionWith(tiles);
+            byte incoming = opacityBySlot[index];
+            if (incoming >= FadeBands.Faint && band.Region.Count != 0 && band.Alpha < FadeBands.Faint &&
+                !band.Window.SetOpacity(incoming))
+                return false;
+            if (!band.Window.SetRegion(combined) ||
+                (band.Region.Count == 0 && !band.Window.SetOpacity(incoming)))
+                return false;
+            band.Region = combined;
+        }
+
+        for (int index = 1; index <= FadeBands.Opaque; index++)
+        {
+            if (bands[index] is not { } band)
+                continue;
+            if (desired[index] is not { } tiles)
+            {
+                if (!band.Window.SetOpacity(0))
+                    return false;
+                band.Region.Clear();
+                band.Activated = false;
+            }
+            else
+            {
+                if (!band.Region.SetEquals(tiles) && !band.Window.SetRegion(tiles))
+                    return false;
+                if (!band.Window.SetOpacity(opacityBySlot[index]))
+                    return false;
+                band.Region = tiles;
+                band.Alpha = opacityBySlot[index];
+                band.Activated = true;
+            }
+        }
+        return true;
+    }
+
+    private bool Arrange(IEnumerable<IconCover> windows)
+    {
+        stack.Clear();
+        stack.AddRange(windows);
+        if (artworkSurface is not null)
+            stack.Add(artworkSurface.Window);
+        handles.Clear();
+        foreach (IconCover window in stack)
+            handles.Add(window.Handle);
+
+        bool desktopOnTop = IsTopmost(desktop);
+        bool arranged = DirectlyAboveDesktop(desktopOnTop, out nint anchor);
+        if (anchor != lastAnchor)
+        {
+            lastAnchor = anchor;
+            filterRefreshAt = 0;
+        }
+        if (!arranged)
+        {
+            // Follow Explorer's z-order group while leaving every app above
+            // Explorer above the covers as well.
+            if (anchor == 0 || IsTopmost(anchor) != desktopOnTop)
+                anchor = desktopOnTop ? -1 : 0; // HWND_TOPMOST / HWND_TOP
+            foreach (IconCover window in stack)
+            {
+                nint after = anchor == 0 && IsTopmost(window.Handle) ? -2 : anchor; // HWND_NOTOPMOST
+                if (!window.PlaceAfter(after))
+                    return false;
+            }
+            if (!DirectlyAboveDesktop(desktopOnTop, out _))
+                return false;
+            filterRefreshAt = 0;
+        }
+        placementChecked = true;
+        return true;
+    }
+
+    private bool OcclusionChanged()
+    {
+        foreach (var (window, frame, _) in occluders)
+        {
+            if (!Native.TryGetVisibleFrame(window, out Rectangle current) || current != frame)
+                return true;
+        }
+        return false;
+    }
+
+    private bool UpdateFilters()
+    {
+        var previous = occluders.Select(entry => entry.Window).ToHashSet();
+        occluders.Clear();
+        var visited = new HashSet<nint>();
+        for (nint window = Native.GetWindow(desktop, Native.GwPrevious); window != 0 && visited.Add(window);
+             window = Native.GetWindow(window, Native.GwPrevious))
+        {
+            if (handles.Contains(window) || !Native.TryGetVisibleFrame(window, out Rectangle frame) ||
+                !frame.IntersectsWith(bandBounds))
+                continue;
+            int style = Native.GetWindowLong(window, -20);
+            bool opaque = (style & (Native.WsExLayered | Native.WsExTransparent)) == 0 &&
+                !ShellCoverage.IsShellFrame(window);
+            occluders.Add((window, frame, opaque));
+        }
+
+        bool sourceChanged = !previous.SetEquals(occluders.Select(entry => entry.Window));
+        nint[] excluded = [desktop, .. handles.Order(), .. occluders.Select(entry => entry.Window).Order()];
+        bool fullyOccluded = occluders.Any(entry => entry.Opaque && entry.Frame.Contains(bandBounds));
+        foreach (IconCover cover in stack)
+        {
+            if (cover == artworkSurface?.Window)
+                continue;
+            cover.FullyOccluded = fullyOccluded;
+            if (!SetFilter(cover, excluded))
+            {
+                // A popup can close between the z-order scan and this call.
+                nint[] current = excluded.Where(Native.IsWindow).ToArray();
+                if (current.Length == excluded.Length || !SetFilter(cover, current))
+                    return false;
+                excluded = current;
+            }
+        }
+
+        // Ordinary focus and shell popups change exclusions, not the wallpaper
+        // source. Keep visible bands while submitting a fresh filtered frame.
+        if (sourceChanged && !fullyOccluded)
+        {
+            foreach (BandWindow band in bands.OfType<BandWindow>())
+            {
+                if (band.Region.Count != 0)
+                    band.LastRepaint = 0;
+            }
+        }
+        return true;
+    }
+
+    private bool SetFilter(IconCover cover, nint[] excluded) =>
+        ApplyFilter is { } filter ? filter(cover, excluded) : cover.SetMagnifierFilter(excluded);
+
+    internal static bool WindowCovers(Rectangle scope, nint window, nint desktop, nint wallpaper)
+    {
+        if (window == 0 || window == desktop || window == wallpaper ||
+            !Native.TryGetVisibleFrame(window, out Rectangle visible) || !visible.Contains(scope) ||
+            ShellCoverage.IsShellFrame(window))
+            return false;
+        int style = Native.GetWindowLong(window, -20);
+        if ((style & Native.WsExTransparent) != 0)
+            return false;
+        // A full-screen layered window can be fading out or transparent.
+        return (style & Native.WsExLayered) == 0 ||
+            !Native.GetLayeredWindowAttributes(window, out _, out byte alpha, out uint flags) ||
+            ((flags & 3) == 2 && alpha == 255);
+    }
+
+    internal static bool OtherWindowCovers(Rectangle scope, nint foreground, nint desktop, nint wallpaper)
+    {
+        var visited = new HashSet<nint>();
+        for (nint window = Native.GetTopWindow(0); window != 0 && window != desktop && visited.Add(window);
+             window = Native.GetWindow(window, Native.GwNext))
+        {
+            if (window != foreground && WindowCovers(scope, window, desktop, wallpaper))
+                return true;
+        }
+        return false;
+    }
+
+    private bool IsOverDesktop(Point point)
+    {
+        const uint gaRoot = 2;
+        nint root = Native.GetAncestor(Native.WindowFromPoint(point), gaRoot);
+        if (root != desktop && root != live?.Source && !handles.Contains(root))
+            return false;
+
+        nint foreground = foregroundWindow();
+        return foreground == desktop || foreground == live?.Source || !ShellCoverage.ForegroundOccludesPoint(foreground, point, desktop);
+    }
+
+    private static bool IsTopmost(nint handle) => (Native.GetWindowLong(handle, -20) & Native.WsExTopmost) != 0;
+
+    private bool DirectlyAboveDesktop(bool desktopOnTop, out nint anchor)
+    {
+        // Win+D can leave Explorer ahead of new non-topmost windows even
+        // after HWND_TOP succeeds. A real predecessor in Explorer's z-order
+        // group works here, even when that predecessor is an invisible IME.
+        int count = 0;
+        nint highestCover = 0;
+        anchor = 0;
+        var visited = new HashSet<nint>();
+        for (nint window = Native.GetWindow(desktop, Native.GwPrevious); window != 0 && visited.Add(window);
+             window = Native.GetWindow(window, Native.GwPrevious))
+        {
+            if (handles.Contains(window))
+            {
+                highestCover = window;
+                if (Native.IsWindowVisible(window) && !Native.IsIconic(window) && IsTopmost(window) == desktopOnTop)
+                    count++;
+                continue;
+            }
+            if (anchor == 0 && IsTopmost(window) == desktopOnTop &&
+                !handles.Contains(Native.GetWindow(window, Native.GwOwner)))
+                anchor = window;
+            if (Native.IsWindowVisible(window))
+            {
+                break;
+            }
+        }
+        return count == handles.Count && (artworkSurface is null || highestCover == artworkSurface.Window.Handle);
+    }
+
+    private void ClearBands()
+    {
+        foreach (BandWindow band in bands.OfType<BandWindow>())
+            band.Window.Dispose();
+        Array.Clear(bands);
+        magnifier?.Dispose();
+        magnifier = null;
+        bandBounds = Rectangle.Empty;
+        ResetPlacement();
+    }
+
+    private void ResetPlacement()
+    {
+        placementChecked = false;
+        filterRefreshAt = 0;
+        filterFailedAt = filterRetryAt = 0;
+        repaintAt = 0;
+        lastAnchor = 0;
+        partialDemand = 0;
+        blending = false;
+        nextWarmup = 0;
+        forcedWarmup = 0;
+    }
+
+    public void Dispose()
+    {
+        RemoveArtwork();
+        foreach (IconCover cover in covers.Values)
+            cover.Dispose();
+        covers.Clear();
+        ClearBands();
+        layout.Clear();
+        selected.Clear();
+        idle.Reset();
+        tail.Clear();
+        displayedTailBands.Clear();
+        handles.Clear();
+        stack.Clear();
+        occluders.Clear();
+        layoutChanged = true;
+        desktop = 0;
+        live = null;
+    }
+}
