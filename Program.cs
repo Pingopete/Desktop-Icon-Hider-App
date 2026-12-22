@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 
 namespace DesktopIconHider;
 
@@ -68,6 +69,7 @@ internal sealed class HiderContext : ApplicationContext
     private readonly NotifyIcon tray;
     private readonly ToolStripMenuItem status = new("Looking for desktop icons") { Enabled = false };
     private readonly ToolStripMenuItem pause = new("Show all icons");
+    private readonly ToolStripMenuItem themes = new("Theme");
     private readonly RevealHotkey hotkey;
     private readonly TrayStatus trayStatus = new();
     private readonly string settingsPath;
@@ -118,6 +120,11 @@ internal sealed class HiderContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Settings", null, (_, _) => OpenSettings());
         menu.Items.Add(pause);
+        foreach (var (choice, name) in new[] { (ThemeChoice.Windows, "Use Windows setting"), (ThemeChoice.Light, "Light"), (ThemeChoice.Dark, "Dark") })
+            themes.DropDownItems.Add(new ToolStripMenuItem(name, null, (_, _) => ChooseTheme(choice)) { Tag = choice });
+        menu.Items.Add(themes);
+        ShowTheme();
+        SystemEvents.UserPreferenceChanged += WindowsPreferenceChanged;
 #if NATIVE_TASKBAR_FADE
         menu.Items.Add("Copy taskbar diagnostics", null, (_, _) => CopyDiagnostics());
 #endif
@@ -171,6 +178,28 @@ internal sealed class HiderContext : ApplicationContext
         ShowStatus(paused ? "Showing all icons" : "Looking for desktop icons", immediate: true);
     }
 
+    private void ChooseTheme(ThemeChoice choice)
+    {
+        preferences = preferences with { Theme = choice };
+        if (!FadeSettings.Save(settingsPath, preferences, Screen.PrimaryScreen?.Bounds.Size ?? new Size(1920, 1080)))
+            ShowStatus("Windows could not save these settings.", immediate: true);
+        ShowTheme();
+    }
+
+    private void ShowTheme()
+    {
+        foreach (ToolStripMenuItem item in themes.DropDownItems)
+            item.Checked = item.Tag is ThemeChoice choice && choice == preferences.Theme;
+        AppTheme.Apply(menu, AppTheme.IsDark(preferences.Theme));
+        settings?.ShowTheme(preferences.Theme);
+    }
+
+    private void WindowsPreferenceChanged(object sender, UserPreferenceChangedEventArgs change)
+    {
+        if (change.Category is UserPreferenceCategory.General or UserPreferenceCategory.Accessibility or UserPreferenceCategory.Color)
+            ShowTheme();
+    }
+
     private void OpenSettings()
     {
         if (settings is null)
@@ -189,7 +218,10 @@ internal sealed class HiderContext : ApplicationContext
                         requestedArtworkLayout = null;
                     }
                 }
+                bool restyle = preferences.Theme != updated.Theme;
                 preferences = updated;
+                if (restyle)
+                    ShowTheme();
 #if NATIVE_TASKBAR_FADE
                 taskbar.Configure(updated);
 #endif
@@ -584,6 +616,7 @@ internal sealed class HiderContext : ApplicationContext
     {
         if (disposing)
         {
+            SystemEvents.UserPreferenceChanged -= WindowsPreferenceChanged;
             timer.Dispose();
 #if NATIVE_TASKBAR_FADE
             events.Dispose();

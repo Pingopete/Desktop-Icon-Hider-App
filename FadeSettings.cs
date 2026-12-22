@@ -39,7 +39,8 @@ internal enum TaskbarMode { Off, FollowCursor, WholeBar }
 
 internal readonly record struct FadePreferences(double Multiplier, int TailMilliseconds = 0, double FullyVisibleReach = 0,
     int IdleFadeMilliseconds = FadeSettings.DefaultIdleFade, bool FadeTaskbar = false,
-    bool LocalTaskbarFade = true, bool CacheIconArtwork = false, int SmoothingMilliseconds = 0)
+    bool LocalTaskbarFade = true, bool CacheIconArtwork = false, int SmoothingMilliseconds = 0,
+    ThemeChoice Theme = ThemeChoice.Windows)
 {
     internal TaskbarMode Mode => !FadeTaskbar ? TaskbarMode.Off :
         LocalTaskbarFade ? TaskbarMode.FollowCursor : TaskbarMode.WholeBar;
@@ -118,12 +119,15 @@ internal static class FadeSettings
             int smoothing = root.TryGetProperty(nameof(FadePreferences.SmoothingMilliseconds), out JsonElement smooth) &&
                 smooth.ValueKind == JsonValueKind.Number && smooth.TryGetInt32(out int smoothingMilliseconds)
                 ? Math.Clamp(smoothingMilliseconds, 0, MaximumSmoothing) : 0;
+            ThemeChoice theme = root.TryGetProperty(nameof(FadePreferences.Theme), out JsonElement look) &&
+                look.ValueKind == JsonValueKind.Number && look.TryGetInt32(out int chosen) && Enum.IsDefined((ThemeChoice)chosen)
+                ? (ThemeChoice)chosen : ThemeChoice.Windows;
             if (root.TryGetProperty("Multiplier", out JsonElement saved) && saved.TryGetDouble(out double multiplier))
-                return new(Clamp(multiplier, display), tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork, smoothing);
+                return new(Clamp(multiplier, display), tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork, smoothing, theme);
             if (root.TryGetProperty("Begin", out JsonElement legacy) && legacy.TryGetInt32(out int pixels))
             {
                 var migrated = new FadePreferences(Clamp(Math.Clamp(pixels, 24, 320) * legacyScale / Basis(display), display),
-                    tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork, smoothing);
+                    tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork, smoothing, theme);
                 Save(path, migrated, display);
                 return migrated;
             }

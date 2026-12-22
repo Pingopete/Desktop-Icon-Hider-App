@@ -67,7 +67,7 @@ internal static partial class Integration
         using var settings = new SettingsForm(new FadePreferences(1), display,
             changed => FadeSettings.Save(cachePath, changed, display));
         var toggle = settings.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single();
-        Check(!toggle.Checked, "The experimental setting was enabled by default.");
+        Check(!toggle.Checked, "Cached artwork was enabled by default.");
         toggle.Checked = true;
         Check(FadeSettings.Load(cachePath, display, 1) == options, "Toggling on did not persist.");
         toggle.Checked = false;
@@ -191,7 +191,7 @@ internal static partial class Integration
         Check(effect.Update(new(host.Handle, 0, scope, Color.Empty, [tile], Live: source), scope, 1),
             "Could not bind the native fixture.");
         effect.SetArtwork(new Dictionary<Rectangle, ArtworkTile> { [tile] = asset });
-        Check(effect.CachedArtworkCount == 1, "Could not create the experimental renderer.");
+        Check(effect.CachedArtworkCount == 1, "Could not create the cached artwork.");
         var radius = new FadeRadius(69);
         Frame(effect, scope, null, radius);
         AssertColor("cached icon hidden", Pixels(point), wallpaper, report);
@@ -211,7 +211,7 @@ internal static partial class Integration
         AssertColor("drag or rename uses only Explorer", Pixels(point), nativeIcon, report);
         effect.SetArtwork(null);
         Frame(effect, scope, point, radius);
-        AssertColor("turning the experiment off restores the normal fade", Pixels(point), nativeIcon, report);
+        AssertColor("turning cached artwork off restores the normal fade", Pixels(point), nativeIcon, report);
         Check(Native.GetAncestor(Native.WindowFromPoint(point), 2) == host.Handle,
             "An artwork or wallpaper window intercepted native input.");
         report.AppendLine("PASS: live background, three artwork opacities, native editing, click-through and switching off.");

@@ -350,7 +350,7 @@ internal static partial class Integration
                 return allow ? null : "Isolated toggle refused.";
             });
         static ComboBox ModeFor(SettingsForm form) =>
-            form.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<ComboBox>().Single();
+            form.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<ComboBox>().Single(list => list.AccessibleName == "Taskbar");
         using (var settings = Open(profile))
         {
             var mode = ModeFor(settings);

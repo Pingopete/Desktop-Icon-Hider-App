@@ -54,6 +54,7 @@ internal static partial class Integration
                 case "--taskbar-states": TaskbarSim.Run(report, path, TaskbarSim.States); break;
                 case "--taskbar-states-hdr": HdrBlend.Override = true; TaskbarSim.Run(report, path, TaskbarSim.States); break;
                 case "--taskbar-windows": TaskbarSim.Run(report, path, TaskbarSim.Windows); break;
+                case "--theme": RunTheme(report, path); break;
                 case "--hdr-fade": RunHdrFade(report); break;
                 case "--strip-steps": RunStripSteps(report); break;
                 case "--taskbar-coverage": TaskbarSim.Run(report, path, TaskbarSim.Coverage); break;
