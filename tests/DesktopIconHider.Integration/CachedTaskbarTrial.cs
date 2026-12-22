@@ -44,8 +44,9 @@ internal static partial class Integration
             {
                 controller.Configure(new(scale, IdleFadeMilliseconds: 0, LocalTaskbarFade: local, CacheIconArtwork: true));
                 Check(controller.Toggle(true) is null, "Could not lease the taskbar for the fixture.");
+                Check(PumpUntil(() => controller.HasCachedArtwork && lease.Validate(0)), "The native cache was not ready before hover.");
                 input = new(near, false, false);
-                Check(PumpUntil(() => controller.HasCachedArtwork && lease.Validate(255)), "The cached renderer did not take over.");
+                Check(PumpUntil(() => controller.HasCachedArtwork && lease.Validate(1)), "The cached renderer did not take over.");
                 Pump();
                 AssertColor("cached taskbar midpoint", Pixels(center), Blend(paper, full, half), report);
                 AssertColor("cached taskbar side", Pixels(side), local ? paper : Blend(paper, sideFull, half), report);

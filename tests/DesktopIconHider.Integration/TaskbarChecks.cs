@@ -77,6 +77,7 @@ internal static partial class Integration
         int revision = local.Revision;
         Step(null, 0, 0, 100);
         Check(local.Revision == revision, "A stationary frame invalidated the taskbar masks.");
+        CheckTaskbarSmoothing(original.Dock);
         report.AppendLine("PASS: both taskbar modes matched the icon curve, 256 levels, moving tail, idle fade, wake and cache reuse.");
         foreach (byte alpha in seen)
             Check(lease.Apply(alpha) && lease.Validate(alpha) && shell.State().Snapshot.Displays[1] == secondary,
@@ -171,6 +172,30 @@ internal static partial class Integration
         }
         report.AppendLine("PASS: taskbar opacity curve and full-opacity dock, opt-in isolation, secondary display invariance, conflict rejection, " +
             "graceful disable, replacement Explorer handling, topology fail-closed, and separate-process recovery after forced owner termination.");
+    }
+
+    private static void CheckTaskbarSmoothing(Rectangle dock)
+    {
+        var radius = new FadeRadius(160);
+        var near = new Point(dock.Left + 800, dock.Top);
+        var next = new Point(near.X + 200, near.Y);
+        foreach (bool local in new[] { false, true })
+        {
+            var map = new TaskbarFadeMap();
+            int column = local ? near.X - dock.Left : 0;
+            void Sample(Point? pointer, long now, int smoothing = 1000) =>
+                map.Sample(dock, pointer, radius, local, 0, 0, now, smoothing);
+            Sample(null, 0);
+            Sample(near, 250);
+            Check(map.Brightness[column] == 64, "Fade-in smoothing should begin immediately at the selected rate.");
+            Sample(near, 1000);
+            Check(map.Peak == 255, "A stationary pointer did not finish the fade-in.");
+            Sample(local ? next : null, 1500);
+            Check(map.Brightness[column] == 128 && (!local || map.Brightness[next.X - dock.Left] == 128),
+                "Local columns did not track their own fade, or the whole bar did not fade out gradually.");
+            Sample(null, 1510, smoothing: 0);
+            Check(map.Peak == 0, "Disabling smoothing should apply the requested opacity immediately.");
+        }
     }
 
     private static void CheckTaskbarResume(StringBuilder report, FixtureTaskbar shell, TaskbarSnapshot original, string directory, string journal)
@@ -312,8 +337,8 @@ internal static partial class Integration
             var mode = ModeFor(settings);
             var panel = settings.Controls.OfType<TableLayoutPanel>().Single();
             Check(mode.SelectedIndex == 0 && changes.Count == 0 && mode.Items.Count == 3 &&
-                panel.Controls.OfType<TrackBar>().Count() == 4 && panel.Controls.OfType<CheckBox>().Count() == 1,
-                "Expected one taskbar mode picker and only the four icon sliders.");
+                panel.Controls.OfType<TrackBar>().Count() == 5 && panel.Controls.OfType<CheckBox>().Count() == 1,
+                "Expected one taskbar mode picker and five shared sliders.");
             mode.SelectedIndex = 1;
             Check(!File.ReadAllText(path).Contains("TaskbarReach"), "Obsolete taskbar distance persisted.");
             Check(FadeSettings.Load(path, display, 1) == (profile with { FadeTaskbar = true }),

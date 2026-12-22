@@ -76,6 +76,8 @@ internal sealed class HiderContext : ApplicationContext
     private long readStartedAt;
     private long nextRead;
     private int readGeneration;
+    private uint readDpi;
+    private uint snapshotDpi;
     private int generation;
     private bool paused;
     private bool covered;
@@ -230,7 +232,9 @@ internal sealed class HiderContext : ApplicationContext
         double scale = dpi == 0 ? 1.0 : dpi / 96.0;
         long now = Environment.TickCount64;
         nint foreground = Native.GetForegroundWindow();
-        if (coverage.IsCovered(scope, foreground, now))
+        bool desktopCovered = coverage.IsCovered(scope, foreground, now);
+        bool desktopReturned = covered && !desktopCovered;
+        if (desktopCovered)
         {
             TraceIcons("suspended for a covering window");
             if (!covered)
@@ -238,24 +242,26 @@ internal sealed class HiderContext : ApplicationContext
                 desktopDrag.Reset();
                 selectionSuspended = false;
                 generation++;
+                nextRead = 0;
                 if (!effect.SuspendForSelection())
                     ClearSnapshot();
             }
             covered = true;
             timer.Interval = 150;
             ShowStatus("Icon fade paused while the desktop is covered");
-            return;
+            if (!preferences.CacheIconArtwork)
+                return;
         }
 
         if (snapshot is { } current &&
-            (current.Monitor != monitor || lastScale != scale || !Native.IsWindowVisible(current.List) ||
+            (current.Monitor != monitor || snapshotDpi != dpi || !Native.IsWindowVisible(current.List) ||
                 (current.Live is not null && !current.Live.StillAvailable())))
         {
             ClearSnapshot();
             nextRead = 0;
         }
 
-        if (covered)
+        if (desktopReturned)
         {
             covered = false;
             nextRead = 0;
@@ -268,7 +274,7 @@ internal sealed class HiderContext : ApplicationContext
         if (pending is { IsCompleted: true } read)
         {
             pending = null;
-            bool relevant = readGeneration == generation && now - readStartedAt <= MaxReadTime;
+            bool relevant = readGeneration == generation && readDpi == dpi && now - readStartedAt <= MaxReadTime;
             if (read.IsCompletedSuccessfully && relevant && read.Result.Monitor == monitor)
             {
                 if (read.Result.Unavailable is { } reason)
@@ -282,12 +288,14 @@ internal sealed class HiderContext : ApplicationContext
                     {
                         TraceIcons($"snapshot unavailable: {reason}");
                         ClearSnapshot();
-                        ShowStatus(reason, immediate: read.Result.WallpaperBlocked);
+                        if (!desktopCovered)
+                            ShowStatus(reason, immediate: read.Result.WallpaperBlocked);
                     }
                 }
                 else if (Native.IsWindowVisible(read.Result.List))
                 {
                     snapshot = read.Result;
+                    snapshotDpi = dpi;
                     retrying = false;
                     layoutCache.Bind(snapshot.List);
                     nextRead = now + (layoutCache.Watching && snapshot.Live is not null ? LayoutResync : ReadInterval);
@@ -297,7 +305,8 @@ internal sealed class HiderContext : ApplicationContext
             else if (read.IsFaulted && relevant)
             {
                 ClearSnapshot();
-                ShowStatus(DesktopItems.DetailsUnavailable);
+                if (!desktopCovered)
+                    ShowStatus(DesktopItems.DetailsUnavailable);
             }
             _ = read.Exception;
         }
@@ -307,18 +316,27 @@ internal sealed class HiderContext : ApplicationContext
             layoutCache.Reading();
             readStartedAt = now;
             readGeneration = generation;
+            readDpi = dpi;
             nextRead = now + ReadInterval;
             bool includeNames = preferences.CacheIconArtwork;
-            pending = Task.Run(() => DesktopItems.ReadPrimary(monitor, includeNames));
+            StaticWallpaper? previousPicture = snapshot?.Picture;
+            pending = Task.Run(() => DesktopItems.ReadPrimary(monitor, includeNames, previousPicture));
         }
 
         if (snapshot is null)
         {
-            timer.Interval = 75;
+            if (!desktopCovered)
+                timer.Interval = 75;
             return;
         }
 
-        bool layoutUpdated = updated || lastScope != scope || lastScale != scale;
+        if (desktopCovered)
+        {
+            UpdateArtwork(snapshot, dpi == 0 ? 96 : dpi, layoutUpdated: false, applyArtwork: false);
+            return;
+        }
+
+        bool layoutUpdated = updated || desktopReturned || lastScope != scope || lastScale != scale;
         if (layoutUpdated)
         {
             if (!effect.Update(snapshot, scope, scale))
@@ -326,7 +344,7 @@ internal sealed class HiderContext : ApplicationContext
                 TraceIcons($"layout update failed: {effect.Failure}");
                 ClearSnapshot();
                 nextRead = now + ReadInterval;
-                ShowStatus("Wallpaper Engine live cover unavailable");
+                ShowStatus("Desktop wallpaper cover unavailable");
                 return;
             }
             lastScope = scope;
@@ -359,7 +377,7 @@ internal sealed class HiderContext : ApplicationContext
         effect.SetSelection(layoutCache.Selection);
 
         if (!effect.Apply(scope, cursor, out bool overDesktop, FadeSettings.Radius(preferences.Multiplier, monitor.Size, preferences.FullyVisibleReach),
-                preferences.TailMilliseconds, ReadPointer, preferences.IdleFadeMilliseconds))
+                preferences.TailMilliseconds, ReadPointer, preferences.IdleFadeMilliseconds, preferences.SmoothingMilliseconds))
         {
             TraceIcons($"icon frame failed: {effect.Failure}");
             ClearSnapshot();
@@ -376,7 +394,7 @@ internal sealed class HiderContext : ApplicationContext
 
     private static Point? ReadPointer() => Native.GetCursorPos(out Point point) ? point : null;
 
-    private void UpdateArtwork(DesktopItems items, uint dpi, bool layoutUpdated)
+    private void UpdateArtwork(DesktopItems items, uint dpi, bool layoutUpdated, bool applyArtwork = true)
     {
         if (pendingArtwork is { IsCompleted: true } result)
         {
@@ -398,7 +416,7 @@ internal sealed class HiderContext : ApplicationContext
 
         if (!preferences.CacheIconArtwork)
             return;
-        if (layoutUpdated)
+        if (layoutUpdated && applyArtwork)
             effect.SetArtwork(cachedArtworkDpi == dpi && SameArtworkLayout(cachedArtworkLayout, items) ? cachedArtwork?.Tiles : null);
         if (items.Names is not null && pendingArtwork is null && !ReferenceEquals(requestedArtworkLayout, items))
         {

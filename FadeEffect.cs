@@ -19,6 +19,11 @@ internal sealed class FadeEffect : IDisposable
     private ArtworkSurface? artworkSurface;
     private Rectangle artworkBounds;
     private readonly VisibilityTail tail = new();
+    private readonly Dictionary<Rectangle, double> smoothed = [];
+    private bool tailFading, smoothingActive, smoothingEnabled;
+    private int lastSmoothingDuration;
+    private long lastFadeFrame;
+    private double smoothingStep;
     private readonly HashSet<Rectangle> selected = [];
     private readonly IdleFade idle = new();
     private byte lastStrength;
@@ -30,6 +35,7 @@ internal sealed class FadeEffect : IDisposable
     private Dictionary<Rectangle, Rectangle> layout = [];
     private Magnifier? magnifier;
     private Color background;
+    private StaticWallpaper? picture;
     private Rectangle monitor;
     private nint desktop;
     private WallpaperEngineLayer? live;
@@ -81,12 +87,13 @@ internal sealed class FadeEffect : IDisposable
 
     internal bool Update(DesktopItems items, Rectangle scope, double scale)
     {
-        if (desktop != items.Desktop || background != items.Background || live != items.Live)
+        if (desktop != items.Desktop || background != items.Background || live != items.Live || picture != items.Picture)
             Dispose();
 
         desktop = items.Desktop;
         monitor = items.Monitor;
         background = items.Background;
+        picture = items.Picture;
         live = items.Live;
         int pad = (int)Math.Ceiling(3 * scale);
         var next = new Dictionary<Rectangle, Rectangle>();
@@ -99,6 +106,7 @@ internal sealed class FadeEffect : IDisposable
             return true;
 
         tail.Clear();
+        smoothed.Clear();
         displayedTailBands.Clear();
         layout = next;
         layoutChanged = true;
@@ -123,7 +131,7 @@ internal sealed class FadeEffect : IDisposable
         {
             if (!covers.ContainsKey(bounds))
             {
-                covers.Add(bounds, new IconCover(bounds, background));
+                covers.Add(bounds, new IconCover(bounds, background, picture));
                 placementChecked = false;
             }
         }
@@ -131,7 +139,7 @@ internal sealed class FadeEffect : IDisposable
     }
 
     internal bool Apply(Rectangle scope, Point? pointer, out bool overDesktop, FadeRadius radius,
-        int tailMilliseconds = 0, Func<Point?>? latest = null, int idleFadeMilliseconds = 0)
+        int tailMilliseconds = 0, Func<Point?>? latest = null, int idleFadeMilliseconds = 0, int smoothingMilliseconds = 0)
     {
         overDesktop = false;
         Failure = null;
@@ -152,23 +160,25 @@ internal sealed class FadeEffect : IDisposable
         overDesktop = exposed.HasValue;
 
         long now = Environment.TickCount64;
+        bool blocked = pointer is Point raw && scope.Contains(raw) && !exposed.HasValue;
         if (live is not null)
-            return ApplyLive(scope, exposed, radius, tailMilliseconds, idleFadeMilliseconds, now, latest, out overDesktop);
+            return ApplyLive(scope, exposed, radius, tailMilliseconds, idleFadeMilliseconds, smoothingMilliseconds,
+                now, latest, blocked, out overDesktop);
 
         if (!Arrange(covers.Values))
             return false;
         byte strength = idle.Sample(exposed, idleFadeMilliseconds, now);
-        if (tailMilliseconds == 0 && !layoutChanged && exposed == lastPointer && radius == lastRadius && strength == lastStrength)
+        int duration = blocked ? 0 : tailMilliseconds;
+        int smoothing = blocked ? 0 : smoothingMilliseconds;
+        if (!layoutChanged && FadeUnchanged(exposed, radius, strength, idleFadeMilliseconds, duration, smoothing, now))
             return true;
 
         layoutChanged = false;
-        lastPointer = exposed;
-        lastRadius = radius;
-        lastStrength = strength;
+        BeginFadeFrame(exposed, radius, strength, idleFadeMilliseconds, duration, smoothing, now);
         artworkFrame.Clear();
         foreach ((Rectangle bounds, Rectangle item) in layout)
         {
-            byte opacity = GetCoverOpacity(bounds, item, exposed, radius, tailMilliseconds, now, strength, out _);
+            byte opacity = GetCoverOpacity(bounds, item, exposed, radius, duration, now, strength, out _);
             if (UseCachedArtwork(item, opacity))
                 opacity = 255;
             if (!covers[bounds].SetOpacity(opacity))
@@ -176,6 +186,39 @@ internal sealed class FadeEffect : IDisposable
         }
         DrawArtwork();
         return true;
+    }
+
+    private bool FadeUnchanged(Point? pointer, FadeRadius radius, byte strength, int idleDuration, int tailDuration,
+        int smoothing, long now)
+    {
+        if (tailFading || smoothingActive || pointer != lastPointer || radius != lastRadius || strength != lastStrength ||
+            idleDuration != lastIdleDuration || tailDuration != lastTailDuration || smoothing != lastSmoothingDuration)
+            return false;
+        lastFadeFrame = now;
+        tail.AdvanceUnchanged(now);
+        return true;
+    }
+
+    private void BeginFadeFrame(Point? pointer, FadeRadius radius, byte strength, int idleDuration, int tailDuration,
+        int smoothing, long now)
+    {
+        smoothingEnabled = smoothing > 0;
+        if (!smoothingEnabled)
+            smoothed.Clear();
+        if (tailDuration == 0 && lastTailDuration > 0)
+        {
+            tail.Clear();
+            displayedTailBands.Clear();
+        }
+        smoothingStep = FadeSmoothing.MaximumChange(smoothing, lastFadeFrame == 0 ? 0 : now - lastFadeFrame);
+        lastFadeFrame = now;
+        lastSmoothingDuration = smoothing;
+        lastPointer = pointer;
+        lastRadius = radius;
+        lastStrength = strength;
+        lastIdleDuration = idleDuration;
+        lastTailDuration = tailDuration;
+        tailFading = smoothingActive = false;
     }
 
     internal void SetSelection(IReadOnlySet<Rectangle> selection)
@@ -257,6 +300,8 @@ internal sealed class FadeEffect : IDisposable
         if (selected.Contains(item))
         {
             tail.Remove(bounds);
+            if (smoothingEnabled)
+                smoothed[bounds] = 255;
             displayedTailBands.Remove(bounds);
             releasing = false;
             return 0;
@@ -266,6 +311,17 @@ internal sealed class FadeEffect : IDisposable
         // Idle dimming has its own deadline. Keep only the dimmed brightness
         // in the movement history so waking up cannot revive a departed icon.
         byte shown = duration == 0 ? target : tail.Sample(bounds, target, duration, now, allowTail: strength == 255);
+        tailFading |= shown > target;
+        if (smoothingEnabled)
+        {
+            double level = FadeSmoothing.Step(smoothed.GetValueOrDefault(bounds), shown, smoothingStep);
+            if (level == 0)
+                smoothed.Remove(bounds);
+            else
+                smoothed[bounds] = level;
+            smoothingActive |= level != shown;
+            shown = (byte)Math.Round(level);
+        }
         releasing = strength < 255 || shown > target;
         return (byte)(255 - shown);
     }
@@ -282,6 +338,8 @@ internal sealed class FadeEffect : IDisposable
     {
         idle.Reset();
         tail.Clear();
+        smoothed.Clear();
+        lastFadeFrame = 0;
         displayedTailBands.Clear();
         layoutChanged = true;
         artworkFrame.Clear();
@@ -301,8 +359,8 @@ internal sealed class FadeEffect : IDisposable
         return true;
     }
 
-    private bool ApplyLive(Rectangle scope, Point? pointer, FadeRadius radius, int duration, int idleDuration, long frameTime,
-        Func<Point?>? latest, out bool overDesktop)
+    private bool ApplyLive(Rectangle scope, Point? pointer, FadeRadius radius, int duration, int idleDuration,
+        int smoothing, long frameTime, Func<Point?>? latest, bool blocked, out bool overDesktop)
     {
         overDesktop = pointer.HasValue;
         if (magnifier is null)
@@ -328,7 +386,8 @@ internal sealed class FadeEffect : IDisposable
         if (!deferColdSetup || frameTime >= nextWarmup &&
             (!pointer.HasValue || frameTime - lastPointerMotion >= 80 || frameTime >= forcedWarmup))
         {
-            int capacity = !pointer.HasValue ? (deferColdSetup ? FadeBands.PartialCapacity : Math.Max(1, partialDemand)) : partialDemand;
+            int capacity = deferColdSetup && artworkTiles.Count < layout.Count ? FadeBands.PartialCapacity :
+                pointer.HasValue ? partialDemand : Math.Max(1, partialDemand);
             for (int index = 1; index <= capacity; index++)
             {
                 if (bands[index] is null)
@@ -379,22 +438,25 @@ internal sealed class FadeEffect : IDisposable
         // cursor coordinate is stored in the compositor or replayed.
         if (latest is not null)
         {
-            pointer = latest() is Point point && AllowsFadePointer(scope, point) ? point : null;
+            Point? sampled = latest();
+            pointer = sampled is Point point && AllowsFadePointer(scope, point) ? point : null;
+            blocked = sampled is Point raw && scope.Contains(raw) && !pointer.HasValue;
             overDesktop = pointer.HasValue;
         }
 
+        if (blocked)
+            duration = smoothing = 0;
         frameTime = Environment.TickCount64;
         byte strength = idle.Sample(pointer, idleDuration, frameTime);
         int opaque = FadeBands.Opaque;
         BandWindow opaqueBand = bands[opaque]!;
         // Keep the regions in place on unchanged frames. Wallpaper pixels
         // still need repainting, even if all of the icons are hidden.
-        if (!layoutChanged && !membershipChanged && warming == 0 && !tail.HasHistory &&
-            pointer == lastPointer && radius == lastRadius && strength == lastStrength &&
-            lastIdleDuration == idleDuration && lastTailDuration == duration &&
-            opaqueBand.Window.LiveReady(frameTime))
+        if (!layoutChanged && !membershipChanged && warming == 0 && opaqueBand.Window.LiveReady(frameTime) &&
+            FadeUnchanged(pointer, radius, strength, idleDuration, duration, smoothing, frameTime))
             return RepaintLive(opaqueBand, frameTime, 0, partialDemand, blending);
 
+        BeginFadeFrame(pointer, radius, strength, idleDuration, duration, smoothing, frameTime);
         long planTiming = StartTiming();
         var requests = new HashSet<Rectangle>?[256];
         Span<byte> floors = stackalloc byte[256];
@@ -556,11 +618,6 @@ internal sealed class FadeEffect : IDisposable
         }
 
         layoutChanged = !artworkDrawn || readyCount < partialDemand || !opaqueBand.Window.LiveReady(frameTime);
-        lastPointer = pointer;
-        lastRadius = radius;
-        lastStrength = strength;
-        lastIdleDuration = idleDuration;
-        lastTailDuration = duration;
         return RepaintLive(opaqueBand, frameTime, warming, readyCount, blend);
     }
 
@@ -922,6 +979,8 @@ internal sealed class FadeEffect : IDisposable
         selected.Clear();
         idle.Reset();
         tail.Clear();
+        smoothed.Clear();
+        lastFadeFrame = 0;
         displayedTailBands.Clear();
         handles.Clear();
         stack.Clear();
@@ -929,5 +988,6 @@ internal sealed class FadeEffect : IDisposable
         layoutChanged = true;
         desktop = 0;
         live = null;
+        picture = null;
     }
 }

@@ -5,10 +5,10 @@ namespace DesktopIconHider;
 
 internal sealed record DesktopItems(nint Desktop, nint List, Rectangle Monitor, Color Background,
     Rectangle[] Items, string? Unavailable = null, bool WallpaperBlocked = false, WallpaperEngineLayer? Live = null,
-    string?[]? Names = null)
+    string?[]? Names = null, StaticWallpaper? Picture = null)
 {
     internal const string DetailsUnavailable = "Windows desktop details unavailable";
-    internal static DesktopItems ReadPrimary(Rectangle monitor, bool includeNames = false)
+    internal static DesktopItems ReadPrimary(Rectangle monitor, bool includeNames = false, StaticWallpaper? previousPicture = null)
     {
         var (desktop, list) = FindExplorerList();
         if (list == 0 || !Native.IsWindowVisible(list))
@@ -16,32 +16,25 @@ internal sealed record DesktopItems(nint Desktop, nint List, Rectangle Monitor, 
 
         try
         {
-            HashSet<uint> renderers = WallpaperEngineLayer.RunningRenderers();
-            if (renderers.Count != 0)
-            {
-                WallpaperEngineLayer? live = WallpaperEngineLayer.Find(desktop, monitor, renderers);
-                if (live is null)
-                    return UnavailableOn(monitor, "Wallpaper Engine backdrop unavailable");
+            WallpaperEngineLayer? live = WallpaperEngineLayer.Find(desktop, monitor, WallpaperEngineLayer.RunningRenderers());
+            if (live is not null)
+                return ReadLayout(Color.Empty, live, null);
 
-                return ReadLayout(Color.Empty, live);
-            }
+            if (StaticWallpaper.Read(monitor, previousPicture) is not { } windows)
+                return UnavailableOn(monitor, "Windows wallpaper is temporarily unavailable", wallpaperBlocked: true);
 
-            Color? color = ReadBackground(monitor);
-            if (color is null)
-                return UnavailableOn(monitor, "A Windows solid-color background is required", wallpaperBlocked: true);
-
-            return ReadLayout(color.Value, null);
+            return ReadLayout(windows.Color, null, windows.Picture);
         }
         catch (Exception error) when (error is COMException or InvalidCastException or ArgumentException)
         {
             return UnavailableOn(monitor, DetailsUnavailable);
         }
 
-        DesktopItems ReadLayout(Color color, WallpaperEngineLayer? live)
+        DesktopItems ReadLayout(Color color, WallpaperEngineLayer? live, StaticWallpaper? picture)
         {
             List<string?>? names = includeNames ? [] : null;
             Rectangle[] bounds = ReadBounds(list, names: names);
-            return new(desktop, list, monitor, color, bounds, Live: live, Names: names?.ToArray());
+            return new(desktop, list, monitor, color, bounds, Live: live, Names: names?.ToArray(), Picture: picture);
         }
     }
 
@@ -155,58 +148,4 @@ internal sealed record DesktopItems(nint Desktop, nint List, Rectangle Monitor, 
         }
     }
 
-    private static Color? ReadBackground(Rectangle primary)
-    {
-        var clsid = new Guid("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD");
-        var wallpaper = (IDesktopWallpaper)Activator.CreateInstance(Type.GetTypeFromCLSID(clsid)!)!;
-        try
-        {
-            const uint slideshowConfigured = 0x2;
-            wallpaper.GetStatus(out uint status);
-            if ((status & slideshowConfigured) != 0)
-                return null;
-
-            wallpaper.GetMonitorDevicePathCount(out uint count);
-            for (uint index = 0; index < count; index++)
-            {
-                wallpaper.GetMonitorDevicePathAt(index, out string id);
-                if (wallpaper.GetMonitorRECT(id, out Native.Rect rect) != 0 || rect.Bounds != primary)
-                    continue;
-
-                if (wallpaper.GetWallpaper(id, out string path) != 0 || !string.IsNullOrEmpty(path))
-                    return null;
-
-                wallpaper.GetBackgroundColor(out uint color);
-                return ColorTranslator.FromWin32((int)color);
-            }
-            return null;
-        }
-        finally
-        {
-            Marshal.ReleaseComObject(wallpaper);
-        }
-    }
-
-    [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IDesktopWallpaper
-    {
-        // Slots preceding the getters keep the native vtable layout.
-        void UnusedSetWallpaper();
-        [PreserveSig] int GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitor,
-            [MarshalAs(UnmanagedType.LPWStr)] out string wallpaper);
-        void GetMonitorDevicePathAt(uint index, [MarshalAs(UnmanagedType.LPWStr)] out string monitor);
-        void GetMonitorDevicePathCount(out uint count);
-        [PreserveSig] int GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitor, out Native.Rect rect);
-        void UnusedSetBackgroundColor();
-        void GetBackgroundColor(out uint color);
-        void UnusedSetPosition();
-        void UnusedGetPosition();
-        void UnusedSetSlideshow();
-        void UnusedGetSlideshow();
-        void UnusedSetSlideshowOptions();
-        void UnusedGetSlideshowOptions();
-        void UnusedAdvanceSlideshow();
-        void GetStatus(out uint state);
-    }
 }

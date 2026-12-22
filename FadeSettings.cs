@@ -34,7 +34,7 @@ internal enum TaskbarMode { Off, FollowCursor, WholeBar }
 
 internal readonly record struct FadePreferences(double Multiplier, int TailMilliseconds = 0, double FullyVisibleReach = 0,
     int IdleFadeMilliseconds = FadeSettings.DefaultIdleFade, bool FadeTaskbar = false,
-    bool LocalTaskbarFade = true, bool CacheIconArtwork = false)
+    bool LocalTaskbarFade = true, bool CacheIconArtwork = false, int SmoothingMilliseconds = 0)
 {
     internal TaskbarMode Mode => !FadeTaskbar ? TaskbarMode.Off :
         LocalTaskbarFade ? TaskbarMode.FollowCursor : TaskbarMode.WholeBar;
@@ -49,6 +49,8 @@ internal static class FadeSettings
     internal const int MaximumSlider = 300;
     internal const int TailStep = 100;
     internal const int MaximumTail = 2000;
+    internal const int MaximumSmoothing = 1000;
+    internal const int SmoothingStep = 50;
     internal const int DefaultIdleFade = 3000;
     internal const int MaximumIdleFade = 10000;
     internal const int IdleFadeStep = 100;
@@ -108,12 +110,15 @@ internal static class FadeSettings
                 local.ValueKind != JsonValueKind.False;
             bool cacheArtwork = root.TryGetProperty(nameof(FadePreferences.CacheIconArtwork), out JsonElement artwork) &&
                 artwork.ValueKind == JsonValueKind.True;
+            int smoothing = root.TryGetProperty(nameof(FadePreferences.SmoothingMilliseconds), out JsonElement smooth) &&
+                smooth.ValueKind == JsonValueKind.Number && smooth.TryGetInt32(out int smoothingMilliseconds)
+                ? Math.Clamp(smoothingMilliseconds, 0, MaximumSmoothing) : 0;
             if (root.TryGetProperty("Multiplier", out JsonElement saved) && saved.TryGetDouble(out double multiplier))
-                return new(Clamp(multiplier, display), tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork);
+                return new(Clamp(multiplier, display), tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork, smoothing);
             if (root.TryGetProperty("Begin", out JsonElement legacy) && legacy.TryGetInt32(out int pixels))
             {
                 var migrated = new FadePreferences(Clamp(Math.Clamp(pixels, 24, 320) * legacyScale / Basis(display), display),
-                    tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork);
+                    tail, reach, idleFade, fadeTaskbar, localFade, cacheArtwork, smoothing);
                 Save(path, migrated, display);
                 return migrated;
             }
@@ -136,6 +141,7 @@ internal static class FadeSettings
                 Multiplier = Clamp(preferences.Multiplier, display),
                 TailMilliseconds = Math.Clamp(preferences.TailMilliseconds, 0, MaximumTail),
                 FullyVisibleReach = ClampReach(preferences.FullyVisibleReach),
+                SmoothingMilliseconds = Math.Clamp(preferences.SmoothingMilliseconds, 0, MaximumSmoothing),
                 IdleFadeMilliseconds = Math.Clamp(preferences.IdleFadeMilliseconds, 0, MaximumIdleFade)
             };
             File.WriteAllText(pending, JsonSerializer.Serialize(stored));

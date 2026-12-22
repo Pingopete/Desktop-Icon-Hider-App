@@ -76,7 +76,8 @@ internal static class WallpaperDiagnostic
                 cache.Bind(snapshot.List);
                 details.AppendLine($"Desktop layout notifications: {cache.Watching}");
             }
-            details.AppendLine($"Production snapshot: {snapshot.Unavailable ?? (snapshot.Live is null ? "solid color" : "live wallpaper")}");
+            string background = snapshot.Live is not null ? "Wallpaper Engine" : snapshot.Picture is not null ? "Windows picture" : "solid color";
+            details.AppendLine($"Production snapshot: {snapshot.Unavailable ?? background}");
             ReportBounds(details, "Production MSAA", snapshot.Items, screen);
         }
         catch (Exception error)

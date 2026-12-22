@@ -4,7 +4,8 @@ param(
     [string]$InstallerPath,
     [Parameter(Mandatory)]
     [string]$AppSource,
-    [string]$WixPath
+    [string]$WixPath,
+    [string]$PreviousInstallerPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,8 +14,8 @@ $compiled = (Resolve-Path -LiteralPath $AppSource).Path
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.OpenDatabase($msi, 0)
 
-function Read-InstallerRow([string]$query, [int]$columns) {
-    $view = $db.OpenView($query)
+function Read-InstallerRow([string]$query, [int]$columns, $source = $db) {
+    $view = $source.OpenView($query)
     try {
         [void]$view.Execute()
         $row = $view.Fetch()
@@ -36,6 +37,35 @@ if ($shortcut[0] -ne 'ProgramMenuFolder' -or $shortcut[1] -notmatch 'Desktop Ico
 $directory = @(Read-InstallerRow 'SELECT `Directory_Parent` FROM `Directory` WHERE `Directory` = ''UserPrograms''' 1)
 if ($directory[0] -ne 'LocalAppDataFolder') { throw 'The install directory is not per-user.' }
 Write-Output 'Verified the per-user install directory, Start menu shortcut and Startup Apps registration.'
+
+$family = @(Read-InstallerRow 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode''' 1)[0]
+$version = [version]@(Read-InstallerRow 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1)[0]
+$appVersion = [version]((Get-Item -LiteralPath (Join-Path $compiled 'DesktopIconHider.dll')).VersionInfo.FileVersion)
+if ($version.ToString(3) -ne $appVersion.ToString(3)) { throw 'The installer and the assembly have different versions.' }
+
+$upgrade = @(Read-InstallerRow 'SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Attributes` FROM `Upgrade` WHERE `ActionProperty` = ''WIX_UPGRADE_DETECTED''' 4)
+if ($upgrade[0] -ne $family -or $upgrade[1] -or [version]$upgrade[2] -ne $version -or
+    (([int]$upgrade[3]) -band 514) -ne 0) { # Exclude OnlyDetect and VersionMaxInclusive.
+    throw 'The installer must replace earlier versions in its upgrade family.'
+}
+$detect = [int]@(Read-InstallerRow 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''FindRelatedProducts''' 1)[0]
+$initialize = [int]@(Read-InstallerRow 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''InstallInitialize''' 1)[0]
+$remove = [int]@(Read-InstallerRow 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''RemoveExistingProducts''' 1)[0]
+$install = [int]@(Read-InstallerRow 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''InstallFiles''' 1)[0]
+if ($detect -ge $remove -or $initialize -ge $remove -or $remove -ge $install) {
+    throw 'The upgrade must detect the previous installation and replace it within the install transaction.'
+}
+if ($PreviousInstallerPath) {
+    $prior = $installer.OpenDatabase((Resolve-Path -LiteralPath $PreviousInstallerPath).Path, 0)
+    $priorFamily = @(Read-InstallerRow 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode''' 1 $prior)[0]
+    $priorVersion = [version]@(Read-InstallerRow 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''' 1 $prior)[0]
+    $priorProduct = @(Read-InstallerRow 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1 $prior)[0]
+    $product = @(Read-InstallerRow 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''' 1)[0]
+    if ($priorFamily -ne $family -or $priorVersion -ge $version -or $priorProduct -eq $product) {
+        throw 'The previous installer would not be detected as an older installation.'
+    }
+    Write-Output "Verified the MSI upgrade path against version $priorVersion."
+}
 
 # Read the embedded cabinet without running an install or changing settings.
 $project = Split-Path -Parent $PSScriptRoot

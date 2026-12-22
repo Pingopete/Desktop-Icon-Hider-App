@@ -4,17 +4,20 @@ A Windows 10 tray utility that fades native desktop icons individually on the pr
 
 ## Run
 
-For an installed copy, exit any existing tray instance and open the [Windows installer](installer/DesktopIconHider-0.3.0-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. Windows manages the startup switch. The app requires the .NET 8 Desktop Runtime for x64.
+For an installed copy, exit any existing tray instance and run the [Windows installer](installer/DesktopIconHider-1.0.0-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. With its Startup switch enabled, it runs when you sign in to Windows. The app requires the .NET 8 Desktop Runtime for x64.
 
-For the portable build, extract all four files into one folder and run DesktopIconHider.exe.
+To update, exit through the tray menu and run the newer MSI. It replaces the installed version in the same location. Your settings are stored in your Windows profile and carry forward.
+
+For the portable build, extract all four files from the [portable ZIP](installer/DesktopIconHider-1.0.0-Static-and-Live.zip) into one folder and run `DesktopIconHider.exe`.
 
 Double-click the tray icon or choose **Settings**:
 
 - **Fade radius** sets where icons start to appear. The scale is based on the shorter dimension of the primary display. For a new profile the default is approximately 2.697× that basis, or 485 px at 3840×2160. The upper end can reach every icon by distance.
 - **Fully visible distance** sets how close an icon needs to be to become fully visible. At zero the prior automatic near-pointer reach is used. Raising it moves that boundary outward inside the same outer radius.
 - **Fade-out tail** defaults to 0.5 seconds for a new profile. Choose **Off** for position-only fading or set a tail of up to 2 seconds.
+- **Fade smoothing** limits how quickly opacity changes in either direction. Choose **Off** for immediate response or set up to 1 second for a full fade.
 - **Idle fade** dims nearby icons after the pointer rests for 2 seconds. Set the fade duration from 0.1 to 10 seconds, or choose **Off** at zero. The default is 3 seconds. Moving the pointer restores normal proximity fading immediately.
-- **Cache icon and taskbar artwork (experimental)** loads icon graphics and taskbar snapshots in the background. Both taskbar modes fade the cached pixels while Windows receives clicks. Explorer takes over during ordinary taskbar interaction, icon selection, dragging, or renaming. Cache misses use the normal fade. The experiment starts off, and cached icon labels can look slightly different from Explorer's.
+- **Cache icon and taskbar artwork (experimental)** loads icon graphics and, when taskbar fading is enabled, a taskbar snapshot at startup. Both taskbar modes blend the artwork over the live desktop without copying the wallpaper. Explorer receives clicks and takes over during ordinary taskbar interaction, icon selection, dragging, or renaming. Until a complete taskbar snapshot is available, the bar uses Windows' whole-bar opacity. The experiment starts off, and cached icon labels can look slightly different from Explorer's.
 
 Settings are saved per Windows user. Existing saved radius and tail values take precedence. When loading the original two-distance settings, the app converts the previous outer distance to a radius multiplier.
 
@@ -24,7 +27,7 @@ Dragging on the desktop temporarily shows the native icons so Explorer can draw 
 
 The app caches icon positions and reuses unchanged fade regions. It listens for Explorer layout changes and refreshes after dragging, renaming or changing display scale. With Wallpaper Engine it also checks the layout every 15 seconds, more often if notifications are unavailable. Icon artwork, selection and text remain live in Explorer.
 
-With Wallpaper Engine running, the app uses filtered live magnification. It updates cursor geometry separately from wallpaper repaints and prepares its live covers while idle. Icons use exact 8-bit opacity whenever the active shades fit across the available covers. Crowded gradients combine up to four layers per icon. During warm-up, nearby shades share a cover. Explorer continues to receive shortcut input. A solid-color Windows background is also supported.
+The app automatically detects when Wallpaper Engine is providing the primary display's backdrop. It uses filtered live magnification in that mode. For a Windows picture, it reads the image and its placement from Windows and caches the rendered background on the primary display. Windows solid colors also work. Explorer continues to receive shortcut input in each mode.
 
 ## Taskbar
 
@@ -36,7 +39,7 @@ The **Taskbar** menu remembers your choice across launches. Older profiles keep 
 - **Follow cursor** uses the icon fade around the pointer. Moving up narrows and dims the visible section. A moving pointer leaves a local trail when the tail is enabled.
 - **Whole bar** applies the same brightness across the full width, based on the distance above the bar.
 
-Both fade modes share **Fade radius**, **Fully visible distance**, **Fade-out tail** and **Idle fade** with the icons. Hovering an app hides the taskbar immediately and clears the tail. Touch the bottom edge of the primary display to open the taskbar over a maximized window. The app reuses the fade curve and regions while Windows draws the buttons, clock and notifications. For a single session run `DesktopIconHider.exe --fade-taskbar` with the previous instance closed.
+Both fade modes share **Fade radius**, **Fully visible distance**, **Fade smoothing**, **Fade-out tail** and **Idle fade** with the icons. Hovering an app hides the taskbar immediately and clears the tail. Touch the bottom edge of the primary display to open the taskbar over a maximized window. The app reuses the fade curve and regions while Windows draws the buttons, clock and notifications. For a single session run `DesktopIconHider.exe --fade-taskbar` with the previous instance closed.
 
 Near-pointer icon fading continues when the pointer is over the primary taskbar.
 
@@ -48,7 +51,7 @@ With Windows auto-hide on, the app leaves it on to keep the original desktop gri
 
 Build with the .NET 8 SDK on Windows. To include the taskbar controls, use `dotnet build DesktopIconHider.csproj -c Release -p:EnableNativeTaskbarFade=true`.
 
-From PowerShell, run `installer/Build-Installer.ps1 -AppSource <build folder> -OutputPath <msi path>` to package the four framework-dependent build files with WiX. The verification script checks the Start menu and startup entries and extracts the payload to a temporary project directory.
+Raise `Version` in `DesktopIconHider.csproj` for each release. From PowerShell, run `installer/Build-Installer.ps1 -AppSource <build folder> -OutputPath <msi path>` to package the four framework-dependent build files with WiX. The installer uses the build's version. The verification script checks the Start menu, startup registration and extracted payload. Pass `-PreviousInstallerPath` to verify the upgrade against an earlier release.
 
 Build the project under tests/DesktopIconHider.Integration. Pass --checks, --fixture, --gradients, --crowded, --idle, --edge, --flicker, --tail-drag, --wide-owned, --latency, --latency-tail, --perf, or --live, followed by a report path. The checks cover settings, timing, visual fade behavior, startup, input state, and the maximum-radius geometry. Desktop fixtures use temporary owned windows on the primary display and record numeric results only.
 

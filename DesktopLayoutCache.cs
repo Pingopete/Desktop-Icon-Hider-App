@@ -3,9 +3,10 @@ using System.Runtime.InteropServices;
 namespace DesktopIconHider;
 
 // Explorer owns the ListView, artwork, text edit and input. Keep only a
-// complete layout and the selected rectangles. All callbacks run on our UI thread.
+// complete layout and the selected rectangles. Selection queries run off the fade thread.
 internal sealed class DesktopLayoutCache : IDisposable
 {
+    private sealed record SelectionRead(DesktopItems Items, int Generation, HashSet<Rectangle>? Rectangles, bool LayoutChanged = false);
     private readonly WinEventProc callback;
     private nint hook;
     private nint list;
@@ -14,6 +15,8 @@ internal sealed class DesktopLayoutCache : IDisposable
     private bool focused;
     private bool selectionDirty;
     private bool editing;
+    private int selectionGeneration;
+    private Task<SelectionRead>? pendingSelection;
     private readonly HashSet<Rectangle> selection = [];
 
     internal DesktopLayoutCache() => callback = OnEvent;
@@ -25,11 +28,12 @@ internal sealed class DesktopLayoutCache : IDisposable
 
     internal void Bind(nint handle)
     {
-        selectionDirty = true;
+        InvalidateSelection();
         if (list == handle && Watching)
             return;
         Dispose();
         list = handle;
+        selectionDirty = true;
         uint thread = Native.GetWindowThreadProcessId(handle, out uint process);
         if (thread != 0 && process != 0)
             hook = SetWinEventHook(0x8000, 0x800C, 0, callback, process, thread, 0);
@@ -39,6 +43,12 @@ internal sealed class DesktopLayoutCache : IDisposable
     {
         // Coalesce a burst of moves, without postponing a read indefinitely.
         refreshAt = Math.Min(refreshAt, now + 70);
+        InvalidateSelection();
+    }
+
+    private void InvalidateSelection()
+    {
+        selectionGeneration++;
         selectionDirty = true;
     }
 
@@ -47,7 +57,7 @@ internal sealed class DesktopLayoutCache : IDisposable
         if (source != hook || hwnd != list || obj is not (-4 or 0))
             return;
         if (kind is >= 0x8006 and <= 0x8009)
-            selectionDirty = true;
+            InvalidateSelection();
         else if (kind <= 0x8004 || kind is 0x800B or 0x800C)
             Invalidate(Environment.TickCount64);
     }
@@ -63,53 +73,71 @@ internal sealed class DesktopLayoutCache : IDisposable
             return;
         if (!active)
         {
+            if (focused)
+                InvalidateSelection();
             focused = false;
             selection.Clear();
             return;
         }
-        if (focused && !selectionDirty && now < nextSelection)
+        if (pendingSelection is { IsCompleted: true } read)
+        {
+            pendingSelection = null;
+            if (read.IsCompletedSuccessfully)
+            {
+                SelectionRead completed = read.Result;
+                if (ReferenceEquals(completed.Items, items) && completed.Generation == selectionGeneration)
+                {
+                    if (completed.LayoutChanged)
+                        Invalidate(now);
+                    else if (completed.Rectangles is { } found)
+                    {
+                        selection.Clear();
+                        selection.UnionWith(found);
+                    }
+                    else
+                    {
+                        nextSelection = now + 150;
+                    }
+                }
+            }
+            _ = read.Exception;
+        }
+        if (pendingSelection is not null || focused && !selectionDirty && now < nextSelection)
             return;
         focused = true;
         selectionDirty = false;
-        nextSelection = now + (Watching ? 500 : 100);
+        nextSelection = now + (Watching ? 2000 : 100);
+        int version = selectionGeneration;
+        pendingSelection = Task.Run(() => ReadSelection(items, version));
+    }
 
-        // Only integer messages, with a bounded wait. Never query a remote
-        // pointer or change the selection, even if the shell is busy.
-        if (!Query(0x1032, 0, 0, out int count) || count < 0)
-            return;
+    private static SelectionRead ReadSelection(DesktopItems items, int version)
+    {
+        nint list = items.List;
+        if (!Query(list, 0x1032, 0, 0, out int count) || count < 0)
+            return new(items, version, null);
         if (count == 0)
-        {
-            selection.Clear();
-            return;
-        }
+            return new(items, version, []);
         int total = ItemCount(list);
         if (total != items.Items.Length || count > total)
-        {
-            Invalidate(now);
-            return;
-        }
+            return new(items, version, null, LayoutChanged: true);
         if (count == total)
-        {
-            selection.Clear();
-            selection.UnionWith(items.Items);
-            return;
-        }
+            return new(items, version, [.. items.Items]);
         var found = new HashSet<Rectangle>();
         int index = -1;
         for (int i = 0; i < count; i++)
         {
-            if (!Query(0x100C, index, 2, out int next) || next <= index || next >= total)
-                return;
+            if (!Query(list, 0x100C, index, 2, out int next) || next <= index || next >= total)
+                return new(items, version, null);
             index = next;
             found.Add(items.Items[index]);
         }
-        selection.Clear();
-        selection.UnionWith(found);
+        return new(items, version, found);
     }
 
-    private bool Query(uint message, int start, int flags, out int value)
+    private static bool Query(nint list, uint message, int start, int flags, out int value)
     {
-        nint ok = SendMessageTimeoutW(list, message, start, flags, 3, 15, out nint result);
+        nint ok = SendMessageTimeoutW(list, message, start, flags, 3, 100, out nint result);
         value = (int)result;
         return ok != 0;
     }
@@ -122,6 +150,7 @@ internal sealed class DesktopLayoutCache : IDisposable
         if (hook != 0)
             UnhookWinEvent(hook);
         list = hook = 0;
+        selectionGeneration++;
         refreshAt = long.MaxValue;
         editing = focused = false;
         selection.Clear();

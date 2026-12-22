@@ -117,7 +117,9 @@ internal sealed unsafe class ArtworkSurface : IDisposable
                 for (int x = left; x < right; x++)
                     buffer[start + x] = ArtworkBitmap.ScalePixel(tile.Pixels[start + x], opacity.Length == 1 ? opacity[0] : opacity[x]);
         }
-        if (!Present(Rectangle.FromLTRB(left, 0, right, bounds.Height)))
+        // One complete strip per compositor update. In particular, submit
+        // both the cleared trailing edge and the new leading edge together.
+        if (!Present())
             return false;
         stripTile = tile;
         if (stripOpacity.Length != opacity.Length)
@@ -126,11 +128,11 @@ internal sealed unsafe class ArtworkSurface : IDisposable
         return true;
     }
 
-    private bool Present(Rectangle area)
+    private bool Present(Rectangle? area = null)
     {
         Point destination = bounds.Location, source = Point.Empty;
         Size size = bounds.Size;
-        Native.Rect dirty = Native.Rect.From(area);
+        Native.Rect dirty = Native.Rect.From(area.GetValueOrDefault());
         var blend = new BlendFunction { Alpha = 255, AlphaFormat = 1 };
         var info = new LayeredWindowInfo
         {
@@ -141,7 +143,7 @@ internal sealed unsafe class ArtworkSurface : IDisposable
             Source = &source,
             Blend = &blend,
             Flags = 2, // ULW_ALPHA
-            Dirty = &dirty
+            Dirty = area.HasValue ? &dirty : null
         };
         return UpdateLayeredWindowIndirect(Window.Handle, in info);
     }

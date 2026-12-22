@@ -35,6 +35,16 @@ internal sealed class SettingsForm : Form
     };
     private readonly Label radiusValue = new() { AutoSize = true };
     private readonly Label tailValue = new() { AutoSize = true };
+    private readonly TrackBar smoothingSlider = new()
+    {
+        Maximum = FadeSettings.MaximumSmoothing / FadeSettings.SmoothingStep,
+        TickStyle = TickStyle.None,
+        SmallChange = 1,
+        LargeChange = 5,
+        AccessibleName = "Fade smoothing",
+        Width = 275
+    };
+    private readonly Label smoothingValue = new() { AutoSize = true };
     private readonly TrackBar idleSlider = new()
     {
         Maximum = FadeSettings.MaximumIdleFade / FadeSettings.IdleFadeStep,
@@ -85,6 +95,9 @@ internal sealed class SettingsForm : Form
         content.Controls.Add(new Label { Text = "Fully visible distance", AutoSize = true, Margin = new Padding(3, 12, 3, 0) });
         content.Controls.Add(fullSlider);
         content.Controls.Add(fullValue);
+        content.Controls.Add(new Label { Text = "Fade smoothing", AutoSize = true, Margin = new Padding(3, 12, 3, 0) });
+        content.Controls.Add(smoothingSlider);
+        content.Controls.Add(smoothingValue);
         content.Controls.Add(new Label { Text = "Fade-out tail", AutoSize = true, Margin = new Padding(3, 12, 3, 0) });
         content.Controls.Add(tailSlider);
         content.Controls.Add(tailValue);
@@ -151,6 +164,8 @@ internal sealed class SettingsForm : Form
 
         radiusSlider.Value = FadeSettings.ToSlider(preferences.Multiplier, display);
         fullSlider.Value = (int)Math.Round(FadeSettings.ClampReach(preferences.FullyVisibleReach) * 100);
+        smoothingSlider.Value = Math.Clamp((int)Math.Round(preferences.SmoothingMilliseconds / (double)FadeSettings.SmoothingStep),
+            smoothingSlider.Minimum, smoothingSlider.Maximum);
         tailSlider.Value = Math.Clamp((int)Math.Round(preferences.TailMilliseconds / (double)FadeSettings.TailStep),
             tailSlider.Minimum, tailSlider.Maximum);
         idleSlider.Value = Math.Clamp((int)Math.Round(preferences.IdleFadeMilliseconds / (double)FadeSettings.IdleFadeStep),
@@ -171,6 +186,11 @@ internal sealed class SettingsForm : Form
         tailSlider.ValueChanged += (_, _) =>
         {
             this.preferences = this.preferences with { TailMilliseconds = tailSlider.Value * FadeSettings.TailStep };
+            Publish();
+        };
+        smoothingSlider.ValueChanged += (_, _) =>
+        {
+            this.preferences = this.preferences with { SmoothingMilliseconds = smoothingSlider.Value * FadeSettings.SmoothingStep };
             Publish();
         };
         idleSlider.ValueChanged += (_, _) =>
@@ -228,6 +248,7 @@ internal sealed class SettingsForm : Form
         radiusValue.Text = $"{radius.Outer:N0} px ({factor:0.##}×)";
         fullValue.Text = preferences.FullyVisibleReach == 0 ? $"{radius.Full:N0} px (default reach)" : $"{radius.Full:N0} px";
         tailValue.Text = preferences.TailMilliseconds == 0 ? "Off" : $"{preferences.TailMilliseconds / 1000.0:0.0} s";
+        smoothingValue.Text = preferences.SmoothingMilliseconds == 0 ? "Off" : $"{preferences.SmoothingMilliseconds / 1000.0:0.00} s";
         idleValue.Text = preferences.IdleFadeMilliseconds == 0 ? "Off" :
             $"{preferences.IdleFadeMilliseconds / 1000.0:0.0} s after {IdleFade.DelayMilliseconds / 1000} s without movement";
     }

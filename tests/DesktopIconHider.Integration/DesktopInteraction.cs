@@ -30,6 +30,7 @@ internal static partial class Integration
         var area = icons.RectangleToScreen(icons.ClientRectangle);
         var items = new DesktopItems(host.Handle, icons.Handle, area, icons.BackColor, DesktopItems.ReadBounds(icons.Handle));
         Check(items.Items.Length == 3, "Unexpected sample icon layout.");
+        CheckIconSmoothing(items, area);
         using var effect = new FadeEffect();
         Check(effect.Update(items, area, 1) && effect.Count == 3, "Sample layout unavailable.");
         var radius = FadeSettings.Radius(1, area.Size);
@@ -38,8 +39,12 @@ internal static partial class Integration
         icons.Items[1].Selected = false;
         icons.Items[2].Selected = true;
         Application.DoEvents();
-        cache.Observe(items, true, 510);
-        Check(cache.Selection.SetEquals([items.Items[0], items.Items[2]]), "Multi-selection did not follow the ListView.");
+        cache.Invalidate(Environment.TickCount64);
+        Check(PumpUntil(() =>
+        {
+            cache.Observe(items, true, Environment.TickCount64);
+            return cache.Selection.SetEquals([items.Items[0], items.Items[2]]);
+        }), "Multi-selection did not follow the ListView.");
         effect.SetSelection(cache.Selection);
         Check(effect.Apply(area, null, out _, radius), $"Unable to apply selection. {effect.Failure} Host {Native.IsWindowVisible(host.Handle)}, covers {ReadOwnCovers(area).Count}.");
         var visible = ReadOwnCovers(area).Where(tile => tile.Alpha > 0).ToArray();
@@ -106,6 +111,25 @@ internal static partial class Integration
         }
         Check(cache.RefreshDue(Environment.TickCount64 + 100), "A move notification did not refresh the layout.");
         report.AppendLine("PASS: native multi-select, uncovered selection, drag reveal, rename, focus loss and layout change notification.");
+
+        using (var pattern = new Bitmap(24, 24))
+        {
+            using (var painter = Graphics.FromImage(pattern))
+                painter.Clear(Color.SteelBlue);
+            StaticWallpaper photo = StaticWallpaper.Render(pattern, area, area, WallpaperPosition.Fill, Color.Black);
+            Rectangle icon = items.Items[0];
+            Point anchor = new(icon.X + icon.Width / 2, icon.Y + Math.Min(icon.Height / 2, 20));
+            Check(effect.Update(items with { Picture = photo }, area, 1) && effect.Apply(area, null, out _, radius) &&
+                ReadOwnCovers(area).Count(tile => tile.Alpha == 255) == 3,
+                "Switching from solid color to a picture did not hide the desktop icons.");
+            Check(effect.Apply(area, anchor, out bool reached, radius) && reached &&
+                ReadOwnCovers(area).Single(tile => tile.Bounds.Contains(icon)).Alpha == 0,
+                "The picture cover did not fade away at the native icon.");
+            Check(effect.Update(items, area, 1) && effect.Apply(area, null, out _, radius) &&
+                ReadOwnCovers(area).Count(tile => tile.Alpha == 255) == 3,
+                "Switching back to a solid color did not restore the fade.");
+        }
+        report.AppendLine("PASS: runtime switches between a Windows picture and solid color, preserving native hover.");
 
         effect.Dispose();
         using var backdrop = new IconCover(area, Color.SteelBlue);
@@ -246,5 +270,38 @@ internal static partial class Integration
         Hover(center);
         Check(effect.CachedArtworkCount == 0 && !Masked(cached), "Disabling cached artwork did not restore normal fading.");
         report.AppendLine("PASS: cached icons render above live wallpaper masks and restore native selection, drag, rename and normal fading.");
+    }
+
+    private static void CheckIconSmoothing(DesktopItems items, Rectangle area)
+    {
+        using var effect = new FadeEffect(() => items.Desktop);
+        Check(effect.Update(items, area, 1), "Could not arrange the smoothed desktop icons.");
+        Rectangle first = items.Items[0];
+        Point center = new(first.Left + first.Width / 2, first.Top + Math.Min(first.Height / 2, 20));
+        var radius = new FadeRadius(35);
+        void Sample(Point? pointer, int duration = 500) =>
+            Check(effect.Apply(area, pointer, out _, radius, smoothingMilliseconds: duration), "The icon smoothing frame failed.");
+        byte Cover(Rectangle item) => ReadOwnCovers(area).Single(tile => tile.Bounds.Contains(item)).Alpha;
+
+        Sample(null);
+        Sample(center);
+        Check(PumpUntil(() =>
+        {
+            Sample(center);
+            return Cover(first) is > 10 and < 245;
+        }), "An icon skipped the intermediate fade-in opacity.");
+        Check(Cover(items.Items[1]) == 255, "Smoothing affected an unvisited icon.");
+        Check(PumpUntil(() =>
+        {
+            Sample(center);
+            return Cover(first) == 0;
+        }), "An icon did not finish its fade-in with a stationary pointer.");
+        Check(PumpUntil(() =>
+        {
+            Sample(null);
+            return Cover(first) is > 10 and < 245;
+        }), "An icon skipped the intermediate fade-out opacity.");
+        Sample(null, duration: 0);
+        Check(Cover(first) == 255, "Turning off smoothing left an icon partially revealed.");
     }
 }

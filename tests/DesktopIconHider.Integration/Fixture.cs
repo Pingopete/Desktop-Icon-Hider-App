@@ -89,6 +89,13 @@ internal static partial class Integration
         idle.Value = 0;
         Check(changed[^1].IdleFadeMilliseconds == 0 && FadeSettings.Load(path, display, 1) == changed[^1],
             "An explicit disabled idle fade was lost.");
+        TrackBar smooth = table.Controls.OfType<TrackBar>().Single(entry => entry.AccessibleName == "Fade smoothing");
+        Check(migrated.SmoothingMilliseconds == 0 && smooth.Value == 0, "Old profiles should keep an immediate fade response.");
+        smooth.Value = smooth.Maximum;
+        Check(changed[^1].SmoothingMilliseconds == 1000 && FadeSettings.Load(path, display, 1) == changed[^1],
+            "One-second smoothing did not save.");
+        smooth.Value = 0;
+        Check(FadeSettings.Load(path, display, 1).SmoothingMilliseconds == 0, "Disabling smoothing did not save.");
         File.WriteAllText(path, """{"Multiplier":2.4,"TailMilliseconds":600,"FullyVisibleReach":0.12}""");
         Check(FadeSettings.Load(path, display, 1) == new FadePreferences(2.4, 600, 0.12, 3000),
             "Existing icon controls were lost when adding idle fade.");
@@ -124,7 +131,12 @@ internal static partial class Integration
         FadeBands.Group([84, 100], floors, 1, clamped);
         Check(clamped[100] >= 98, "Grouping made a releasing icon brighter than its last visible shade.");
         CheckTailAndDrag(report);
+        var motion = new VisibilityTail();
+        motion.Sample(centerIcon, 255, 1000, 1);
+        motion.AdvanceUnchanged(5000);
+        Check(motion.Sample(centerIcon, 0, 1000, 5200) == 204, "A stationary period consumed the next fade-out tail.");
         report.AppendLine("PASS: tray status, slider limits and monotonicity, resolution scaling, legacy migration, save/reload, and fade ordering.");
+        CheckStaticWallpaper(report);
 
         // Start the same tray context with a test settings path in the private desktop.
         if (Native.GetShellWindow() != 0)

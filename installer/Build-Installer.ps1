@@ -4,7 +4,7 @@ param(
     [string]$AppSource,
     [Parameter(Mandatory)]
     [string]$OutputPath,
-    [string]$Version = '0.3.0',
+    [string]$Version,
     [string]$WixPath
 )
 
@@ -20,6 +20,12 @@ foreach ($file in $files) {
     }
 }
 
+$appVersion = [version]((Get-Item -LiteralPath (Join-Path $compiled 'DesktopIconHider.dll')).VersionInfo.FileVersion)
+$packageVersion = $appVersion.ToString(3)
+if ($Version -and $Version -ne $packageVersion) {
+    throw "Installer version $Version differs from app version $packageVersion. Update the version in DesktopIconHider.csproj and rebuild."
+}
+
 if (!$WixPath) {
     $tools = Join-Path $project 'obj\installer-tools'
     $WixPath = Join-Path $tools 'wix.exe'
@@ -32,7 +38,7 @@ if (!$WixPath) {
 $working = Join-Path $project 'obj\installer-build'
 New-Item -ItemType Directory -Path $working -Force | Out-Null
 $buildArgs = @('build', (Join-Path $PSScriptRoot 'DesktopIconHider.wxs'), '-arch', 'x64',
-    '-d', "AppSource=$compiled", '-d', "Version=$Version", '-intermediateFolder', $working, '-out', $output)
+    '-d', "AppSource=$compiled", '-d', "Version=$packageVersion", '-intermediateFolder', $working, '-out', $output)
 & $WixPath @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 Get-Item -LiteralPath $output

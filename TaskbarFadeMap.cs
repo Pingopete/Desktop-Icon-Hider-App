@@ -7,6 +7,7 @@ internal sealed class TaskbarFadeMap
     private readonly IdleFade idle = new();
     private byte[] row = [];
     private double[] history = [];
+    private double[] smoothed = [];
     private byte[] visible = [];
     private byte[] cover = [];
     private FadeRadius cachedRadius;
@@ -14,6 +15,7 @@ internal sealed class TaskbarFadeMap
     private int lastX = int.MinValue;
     private byte lastStrength;
     private int lastTail;
+    private int lastSmoothing;
     private long lastAt;
     private bool releasing;
     private bool valid;
@@ -27,11 +29,13 @@ internal sealed class TaskbarFadeMap
     {
         idle.Reset();
         Array.Clear(history);
+        Array.Clear(smoothed);
         Peak = 0;
         valid = releasing = false;
     }
 
-    internal void Sample(Rectangle dock, Point? pointer, FadeRadius radius, bool local, int tail, int idleTime, long now)
+    internal void Sample(Rectangle dock, Point? pointer, FadeRadius radius, bool local, int tail, int idleTime, long now,
+        int smoothing = 0)
     {
         int length = local ? dock.Width : 1;
         if (length != visible.Length)
@@ -40,6 +44,7 @@ internal sealed class TaskbarFadeMap
             visible = new byte[length];
             cover = new byte[length];
             history = new double[length];
+            smoothed = new double[length];
             cachedY = -1;
             Reset();
         }
@@ -53,9 +58,9 @@ internal sealed class TaskbarFadeMap
         // Reuse the distance curve for horizontal movement. A stationary
         // profile needs no new work unless a tail or idle fade is progressing.
         bool rebuild = y != cachedY || radius != cachedRadius;
-        long elapsed = now - lastAt;
+        long elapsed = valid ? now - lastAt : 0;
         lastAt = now;
-        if (!rebuild && valid && !releasing && x == lastX && strength == lastStrength && lastTail == tail)
+        if (!rebuild && valid && !releasing && x == lastX && strength == lastStrength && lastTail == tail && lastSmoothing == smoothing)
             return;
         if (rebuild)
         {
@@ -70,15 +75,20 @@ internal sealed class TaskbarFadeMap
 
         byte peak = 0;
         releasing = false;
+        double maximumChange = FadeSmoothing.MaximumChange(smoothing, elapsed);
         for (int i = 0; i < length; i++)
         {
             byte target = FadeRadius.WithStrength(row[Math.Abs(i - x)], strength);
             double level = strength == 255 && valid
                 ? VisibilityTail.Release(history[i], target, elapsed, tail) : target;
-            byte shown = (byte)Math.Round(level);
-            history[i] = tail == 0 || shown == 0 ? 0 : level;
-            visible[i] = shown;
+            byte withTail = (byte)Math.Round(level);
+            history[i] = tail == 0 || withTail == 0 ? 0 : level;
             releasing |= history[i] > target;
+            double output = FadeSmoothing.Step(smoothed[i], withTail, maximumChange);
+            smoothed[i] = output;
+            releasing |= output != withTail;
+            byte shown = (byte)Math.Round(output);
+            visible[i] = shown;
             peak = Math.Max(peak, shown);
         }
 
@@ -99,6 +109,7 @@ internal sealed class TaskbarFadeMap
         Peak = peak;
         lastStrength = strength;
         lastTail = tail;
+        lastSmoothing = smoothing;
         lastX = x;
         valid = true;
     }

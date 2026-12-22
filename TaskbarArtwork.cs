@@ -6,17 +6,51 @@ internal static class TaskbarArtwork
 {
     private static int capturing;
 
-    internal static Task<ArtworkTile?> CaptureAsync(nint window, Size size) => Task.Run(() =>
+    internal static Task<ArtworkTile?> CaptureAsync(nint window, Size size, ArtworkTile? opaqueReference) => Task.Run(() =>
     {
         // PrintWindow is synchronous. Let the old rendering path continue
         // if Explorer is busy, and never queue a second capture behind it.
         if (Interlocked.Exchange(ref capturing, 1) != 0)
             return null;
-        try { return Capture(window, size); }
+        try
+        {
+            if (opaqueReference is null)
+                return NativeOpacity(window) == 255 && Capture(window, size) is { } full && NativeOpacity(window) == 255
+                    ? full : null;
+
+            // WM_PRINT may provide the underlying artwork while the native
+            // window is dimmed. Accept it only if it still looks undimmed.
+            foreach (uint flags in new uint[] { 0, 2 })
+            {
+                if (Capture(window, size, flags) is { } frame && SameBackground(opaqueReference, frame))
+                    return frame;
+            }
+            return null;
+        }
         finally { Volatile.Write(ref capturing, 0); }
     });
 
-    internal static ArtworkTile? Capture(nint window, Size size)
+    private static byte NativeOpacity(nint window) =>
+        Native.GetLayeredWindowAttributes(window, out _, out byte alpha, out uint flags) && (flags & 2) != 0
+            ? alpha : (byte)255;
+
+    internal static bool SameBackground(ArtworkTile prior, ArtworkTile next)
+    {
+        int samples = 0, matches = 0;
+        for (int y = 0; y < prior.Size.Height; y += 5)
+        {
+            int offset = y * prior.Size.Width;
+            for (int x = 0; x < prior.Size.Width; x += 7)
+            {
+                samples++;
+                if (prior.Pixels[offset + x] == next.Pixels[offset + x])
+                    matches++;
+            }
+        }
+        return matches * 10 >= samples * 9;
+    }
+
+    internal static ArtworkTile? Capture(nint window, Size size, uint flags = 2)
     {
         if (!Native.TryGetWindowBounds(window, out Rectangle bounds) || bounds.Size != size ||
             size.Width <= 0 || size.Height <= 0 || (long)size.Width * size.Height > 4_000_000)
@@ -31,13 +65,18 @@ internal static class TaskbarArtwork
             if (bitmap == 0 || data == 0)
                 return null;
             previous = ArtworkBitmap.SelectObject(dc, bitmap);
-            if (previous is 0 or -1 || !PrintWindow(window, dc, 2)) // PW_RENDERFULLCONTENT
+            if (previous is 0 or -1)
                 return null;
             int[] pixels = new int[size.Width * size.Height];
+            const int unpainted = 0x01ff00ff;
+            Array.Fill(pixels, unpainted);
+            Marshal.Copy(pixels, 0, data, pixels.Length);
+            if (!PrintWindow(window, dc, flags))
+                return null;
             Marshal.Copy(data, pixels, 0, pixels.Length);
             // Some implementations return an unpainted or uniformly painted
             // bitmap. The native fade remains usable when the capture fails.
-            if (!HasArtwork(pixels))
+            if (Array.IndexOf(pixels, unpainted) >= 0 || !HasArtwork(pixels))
                 return null;
             for (int i = 0; i < pixels.Length; i++)
                 pixels[i] |= unchecked((int)0xff000000);
@@ -71,123 +110,112 @@ internal static class TaskbarArtwork
 
 internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : IDisposable
 {
-    private Magnifier? magnifier;
-    private IconCover? backdrop;
     private ArtworkSurface? surface;
     private Task<ArtworkTile?>? pending;
     private ArtworkTile? current;
-    private long nextCapture, nextPlacement, nextRepaint, captureDeadline;
-    private bool placed, failed;
-    internal bool HasArtwork => current is not null;
+    private ArtworkTile? opaqueReference;
+    private ArtworkTile? dimmedCandidate;
+    private bool capturingOpaque;
+    private long nextCapture, nextPlacement;
+    private bool placed, unavailable;
+    internal bool HasArtwork => current is not null && !unavailable;
+    internal bool Matches(TaskbarSnapshot snapshot) => snapshot.Window == original.Window && snapshot.Dock == original.Dock;
 
-    internal bool Present(ReadOnlySpan<byte> opacity, long now, bool nativeIsOpaque)
+    internal void Warm(long now, bool nativeIsOpaque, bool refreshWhileDimmed = false)
     {
-        if (failed)
-            return false;
-        if (backdrop is null && !Prepare())
-            return Fail();
+        if (unavailable)
+            return;
+        surface ??= ArtworkSurface.TryCreate(original.Dock);
+        if (surface is null)
+        {
+            unavailable = true;
+            return;
+        }
         if (pending is { IsCompleted: true } read)
         {
-            if (read.IsCompletedSuccessfully && read.Result is { } next &&
-                (current is null || !current.Pixels.AsSpan().SequenceEqual(next.Pixels)))
-                current = next;
+            if (read.IsCompletedSuccessfully && read.Result is { } next)
+            {
+                bool matchesCurrent = current is not null && current.Pixels.AsSpan().SequenceEqual(next.Pixels);
+                // A dimmed or retracting native window can return a transient
+                // frame. A single capture must never replace good artwork.
+                if (capturingOpaque || matchesCurrent || dimmedCandidate is { } candidate &&
+                    candidate.Pixels.AsSpan().SequenceEqual(next.Pixels))
+                {
+                    if (!matchesCurrent)
+                        current = next;
+                    if (capturingOpaque)
+                        opaqueReference = current;
+                    dimmedCandidate = null;
+                }
+                else
+                {
+                    dimmedCandidate = next;
+                }
+            }
+            else
+            {
+                dimmedCandidate = null;
+                if (!capturingOpaque)
+                    nextCapture = now + 15000;
+            }
             _ = read.Exception;
             pending = null;
         }
-        if (nativeIsOpaque && pending is null && now >= nextCapture)
+        if ((nativeIsOpaque || refreshWhileDimmed && opaqueReference is not null) && pending is null && now >= nextCapture)
         {
-            nextCapture = now + 250;
-            pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size);
+            nextCapture = now + (current is null ? 500 : dimmedCandidate is not null ? 300 : 5000);
+            capturingOpaque = nativeIsOpaque;
+            pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size, nativeIsOpaque ? null : opaqueReference);
         }
+    }
+
+    internal bool Present(ReadOnlySpan<byte> opacity, long now)
+    {
+        if (!HasArtwork || surface is null || current is null)
+            return false;
+
+        // The live desktop is already under this window. DWM blends the
+        // translucent Explorer artwork over it, including on an HDR output.
+        // No copy of the wallpaper or foreground window is involved.
+        if (!surface.DrawStrip(current, opacity))
+            return Fail();
+
         if (!placed || now >= nextPlacement)
         {
             nint bar = original.Window.Hwnd;
-            nint anchor = PreviousVisible(bar);
-            if (anchor != backdrop!.Handle || PreviousVisible(anchor) != surface!.Window.Handle)
+            nint anchor = Native.GetWindow(bar, Native.GwPrevious);
+            if (anchor != surface.Window.Handle)
             {
-                while (anchor == backdrop.Handle || anchor == surface!.Window.Handle)
-                    anchor = PreviousVisible(anchor);
                 bool topmost = (Native.GetWindowLong(bar, -20) & Native.WsExTopmost) != 0;
                 if (anchor == 0 && topmost)
                     anchor = -1; // HWND_TOPMOST
-                if (!backdrop.PlaceAfter(anchor) || !surface!.Window.PlaceAfter(anchor) ||
-                    PreviousVisible(bar) != backdrop.Handle || PreviousVisible(backdrop.Handle) != surface.Window.Handle)
+                if (!surface.Window.PlaceAfter(anchor) || Native.GetWindow(bar, Native.GwPrevious) != surface.Window.Handle)
                     return Fail();
             }
             nextPlacement = now + 125;
             placed = true;
         }
-        if (now >= nextRepaint)
-        {
-            if (!backdrop!.RefreshMagnifier())
-                return Fail();
-            nextRepaint = now + 32;
-        }
-        if (!backdrop!.LiveReady(now))
-            return false;
-        if (current is null)
-        {
-            if (captureDeadline == 0)
-                captureDeadline = now + 650;
-            if (now > captureDeadline)
-                return Fail();
-        }
-        else if (!surface!.DrawStrip(current, opacity))
-        {
-            return Fail();
-        }
-        return backdrop.SetOpacity(255) || Fail();
-    }
-
-    private bool Prepare()
-    {
-        magnifier = new Magnifier();
-        if (!magnifier.Initialize())
-            return false;
-        surface = ArtworkSurface.TryCreate(original.Dock);
-        if (surface is null)
-            return false;
-        backdrop = new IconCover(original.Dock, Color.Empty);
-        return backdrop.CreateMagnifier() &&
-            backdrop.SetMagnifierFilter([original.Window.Hwnd, surface.Window.Handle, backdrop.Handle]);
-    }
-
-    private static nint PreviousVisible(nint window)
-    {
-        nint previous = Native.GetWindow(window, Native.GwPrevious);
-        var visited = new HashSet<nint>();
-        while (previous != 0 && visited.Add(previous) && !Native.IsWindowVisible(previous))
-            previous = Native.GetWindow(previous, Native.GwPrevious);
-        return Native.IsWindowVisible(previous) ? previous : 0;
+        return true;
     }
 
     internal void Hide()
     {
-        if (surface is not null && Native.IsWindowVisible(surface.Window.Handle))
-            surface.Window.Hide();
-        if (backdrop is not null && Native.IsWindowVisible(backdrop.Handle))
-        {
-            backdrop.SetOpacity(0);
-            backdrop.Hide();
-        }
+        if (placed)
+            surface?.Window.Hide();
         placed = false;
-        captureDeadline = 0;
     }
 
     private bool Fail()
     {
-        failed = true;
+        unavailable = true;
         Dispose();
         return false;
     }
 
     public void Dispose()
     {
+        placed = false;
         surface?.Dispose();
         surface = null;
-        backdrop?.Dispose();
-        backdrop = null;
-        magnifier?.Dispose();
-        magnifier = null;
     }
 }

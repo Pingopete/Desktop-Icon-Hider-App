@@ -5,6 +5,7 @@ namespace DesktopIconHider;
 internal sealed class IconCover : NativeWindow, IDisposable
 {
     private readonly Color color;
+    private readonly StaticWallpaper? picture;
     private byte opacity;
     private bool hasOpacity;
     private nint magnified;
@@ -12,10 +13,11 @@ internal sealed class IconCover : NativeWindow, IDisposable
     private nint[] excluded = [];
     private long readyAt = long.MaxValue;
 
-    internal IconCover(Rectangle bounds, Color color)
+    internal IconCover(Rectangle bounds, Color color, StaticWallpaper? picture = null)
     {
         Bounds = bounds;
         this.color = color;
+        this.picture = picture;
         CreateHandle(new CreateParams
         {
             Style = unchecked((int)0x80000000), // WS_POPUP
@@ -161,7 +163,9 @@ internal sealed class IconCover : NativeWindow, IDisposable
                 nint dc = Native.BeginPaint(message.HWnd, out Native.PaintStruct paint);
                 try
                 {
-                    if (dc != 0 && !color.IsEmpty)
+                    if (dc != 0 && picture is not null)
+                        picture.Paint(dc, Bounds);
+                    else if (dc != 0 && !color.IsEmpty)
                     {
                         using var graphics = Graphics.FromHdc(dc);
                         using var brush = new SolidBrush(color);

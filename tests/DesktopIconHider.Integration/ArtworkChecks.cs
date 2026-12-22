@@ -7,6 +7,14 @@ internal static partial class Integration
     {
         var snapshot = new NativeTaskbar().Read() ?? throw new InvalidOperationException("No taskbar was available.");
         var timer = System.Diagnostics.Stopwatch.StartNew();
+        bool layered = new NativeTaskbar().ReadAlpha(snapshot.Window, out byte alpha);
+        report.AppendLine($"Native layered opacity: {(layered ? alpha : 255)}.");
+        foreach (uint flags in new uint[] { 0, 1, 2 })
+        {
+            var frame = TaskbarArtwork.Capture(snapshot.Window.Hwnd, snapshot.Dock.Size, flags);
+            report.AppendLine(frame is null ? $"PrintWindow({flags}): no complete frame." :
+                $"PrintWindow({flags}): {frame.Pixels.Distinct().Count()} colors, median RGB 0x{(frame.Pixels.Order().ElementAt(frame.Pixels.Length / 2) & 0xffffff):X6}.");
+        }
         ArtworkTile? cached = TaskbarArtwork.Capture(snapshot.Window.Hwnd, snapshot.Dock.Size);
         Check(cached is not null, "Explorer did not return usable taskbar pixels.");
         using var image = new Bitmap(cached!.Size.Width, cached.Size.Height,
@@ -102,6 +110,15 @@ internal static partial class Integration
             "The whole taskbar fade did not scale every column equally.");
         Check(strip.DrawStrip(stripTile, [128, 255, 128]) && StripPixel(1) == 0xff806040,
             "The cached taskbar failed to update a changed column.");
+        for (int step = 0; step < 60; step++)
+        {
+            byte leftOpacity = step % 2 == 0 ? (byte)255 : (byte)0;
+            byte rightOpacity = (byte)(255 - leftOpacity);
+            Check(strip.DrawStrip(stripTile, [leftOpacity, 2, rightOpacity]) &&
+                StripPixel(0) == (uint)ArtworkBitmap.ScalePixel(stripTile.Pixels[0], leftOpacity) &&
+                StripPixel(1) == 0x02010101 && StripPixel(2) == (uint)ArtworkBitmap.ScalePixel(stripTile.Pixels[2], rightOpacity),
+                "A rapid profile jump left pixels at the previous position or changed the faint center.");
+        }
         using var nativeBar = new FixtureWindow(new Rectangle(60, 60, 64, 32), Color.SteelBlue);
         nativeBar.Paint += (_, args) =>
         {
@@ -127,23 +144,26 @@ internal static partial class Integration
             nativeBar.Bounds, nativeBar.Bounds, Native.WsExTopmost, 0, [desktop], false);
         using var cachedBar = new TaskbarArtworkCache(snap);
         long finish = Environment.TickCount64 + 1800;
-        bool displayed = false;
         while (Environment.TickCount64 < finish)
         {
-            displayed = cachedBar.Present([128], Environment.TickCount64, nativeIsOpaque: true);
-            if (displayed && cachedBar.HasArtwork)
+            cachedBar.Warm(Environment.TickCount64, nativeIsOpaque: true);
+            if (cachedBar.HasArtwork)
                 break;
             Application.DoEvents();
             Thread.Sleep(12);
         }
-        Check(displayed && cachedBar.HasArtwork &&
+        Check(cachedBar.HasArtwork, "The startup taskbar cache required a reveal to load.");
+        nativeBar.Opacity = 1.0 / 255;
+        Check(Native.GetLayeredWindowAttributes(nativeBar.Handle, out _, out byte fixtureOpacity, out _) && fixtureOpacity == 1,
+            "Could not keep the fixture hit-testable at minimum opacity.");
+        Check(cachedBar.Present([128], Environment.TickCount64) &&
             Native.GetAncestor(Native.WindowFromPoint(new Point(nativeBar.Left + 5, nativeBar.Top + 5)), 2) == nativeBar.Handle,
             "The production taskbar cache did not draw a captured frame while preserving native input.");
         cachedBar.Hide();
         report.AppendLine("PASS: cached artwork toggle defaults off, persists in both directions, and scales premultiplied pixels.");
         report.AppendLine("PASS: native layered uploads erase departed artwork and retain unchanged pixels.");
-        report.AppendLine("PASS: cached taskbar artwork renders column and whole-bar opacities.");
-        report.AppendLine("PASS: undimmed background capture and native input through the cached taskbar.");
+        report.AppendLine("PASS: cached taskbar artwork renders whole-bar opacity and clears the previous position during rapid profile changes.");
+        report.AppendLine("PASS: taskbar artwork prepared before any reveal, with native input through the transparent artwork.");
     }
 
     private static void RunArtworkPixels(StringBuilder report)

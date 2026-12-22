@@ -8,11 +8,15 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private FrameClock? timer;
     private TaskbarLease? lease;
     private TaskbarLease? suspended;
+    private TaskbarSnapshot? starting;
     private TaskbarWatchdog? watchdog;
+    private long warmupDeadline;
     private long recheck;
     private long resumeAt;
     private long resumeDeadline;
     private long lastShellRetry;
+    private long lastPointerMotion;
+    private Point? lastPointer;
     private byte alpha = 255;
     private FadePreferences preferences = new(1);
     private TaskbarGradient? gradient;
@@ -29,7 +33,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             cachedArtwork?.Dispose();
             cachedArtwork = null;
         }
-        if (!preferences.LocalTaskbarFade)
+        if (!preferences.LocalTaskbarFade || preferences.CacheIconArtwork)
         {
             gradient?.Dispose();
             gradient = null;
@@ -55,7 +59,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         };
     }
 
-    internal bool Active => lease is not null || Suspended;
+    internal bool Active => lease is not null || starting is not null || Suspended;
     internal bool HasCachedArtwork => cachedArtwork?.HasArtwork == true;
     internal bool Suspended => suspended is not null;
     internal event Action<string>? Stopped;
@@ -74,7 +78,19 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         if (shell.Read() is not { CanLease: true } original)
             return "Taskbar fading requires the native bottom taskbar with no conflicting appbar or secondary taskbar.";
         if (readInput(original).Fullscreen)
+        {
             suspended = new TaskbarLease(shell, original);
+            WarmArtwork(original, Environment.TickCount64, canCapture: true);
+        }
+        else if (preferences.CacheIconArtwork && shell is NativeTaskbar)
+        {
+            // Capture Explorer at its native brightness, before leasing and
+            // dimming it. The first hover never triggers initialization.
+            long now = Environment.TickCount64;
+            starting = original;
+            warmupDeadline = now + 1000;
+            WarmArtwork(original, now, canCapture: true);
+        }
         else if (Acquire(original) is { } error)
             return error;
 
@@ -102,8 +118,30 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private void Update()
     {
         long now = Environment.TickCount64;
+        if (starting is { } preparing)
+        {
+            WarmArtwork(preparing, now, canCapture: true);
+            if (preferences.CacheIconArtwork && !HasCachedArtwork && now < warmupDeadline)
+                return;
+            starting = null;
+            if (readInput(preparing).Fullscreen)
+            {
+                suspended = new TaskbarLease(shell, preparing);
+                timer!.Interval = 150;
+                SuspensionChanged?.Invoke();
+                return;
+            }
+            if (Acquire(preparing) is { } error)
+            {
+                StopWithStatus(error);
+                return;
+            }
+        }
         if (suspended is { } waiting)
         {
+            // A covering app keeps the effect suspended, but does not prevent
+            // reading Explorer's unmodified taskbar for the next desktop visit.
+            WarmArtwork(waiting.Original, now, canCapture: !HasCachedArtwork);
             if (readInput(waiting.Original).Fullscreen)
             {
                 resumeAt = resumeDeadline = 0;
@@ -173,6 +211,12 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             }
         }
 
+        if (input.Pointer != lastPointer)
+        {
+            lastPointer = input.Pointer;
+            lastPointerMotion = now;
+        }
+
         byte target;
         if (input.OverApp || input.Fullscreen)
         {
@@ -188,15 +232,29 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         {
             var radius = FadeSettings.Radius(preferences.Multiplier, original.Primary.Bounds.Size, preferences.FullyVisibleReach);
             map.Sample(original.Dock, input.Pointer, radius, preferences.LocalTaskbarFade, preferences.TailMilliseconds,
-                preferences.IdleFadeMilliseconds, now);
+                preferences.IdleFadeMilliseconds, now, preferences.SmoothingMilliseconds);
             target = map.Peak;
         }
+        // Keep the startup capture. Maintenance is only useful while the bar
+        // is visible, and should not ask Explorer to paint during a sweep.
+        bool refresh = target != 0 && now - lastPointerMotion >= 250;
+        WarmArtwork(original, now, canCapture: alpha == 255 && refresh, refreshWhileDimmed: refresh);
         bool local = preferences.LocalTaskbarFade && target != 0 && !input.Hold && !input.Fullscreen;
         timer!.Interval = local || target is > 0 and < 255 ? 8 : 16;
-        // Hide the native bar before removing the masks over it.
-        if (target == 0 && !ApplyOpacity(0))
+        if (preferences.LocalTaskbarFade && !preferences.CacheIconArtwork && shell is NativeTaskbar && !input.Fullscreen)
+            gradient ??= new TaskbarGradient(original);
+        if (target == 0)
+        {
+            cachedArtwork?.Hide();
+            if (gradient?.Update(null) == false)
+            {
+                StopWithStatus("Taskbar gradient unavailable. Select Whole bar to fade the entire taskbar.");
+                return;
+            }
+            ApplyOpacity(0);
             return;
-        if (input.Hold && target != 0)
+        }
+        if (input.Hold || (!preferences.LocalTaskbarFade && target == 255))
         {
             if (ApplyOpacity(target))
             {
@@ -205,23 +263,21 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             }
             return;
         }
-        if (preferences.CacheIconArtwork && shell is NativeTaskbar && target != 0 && !input.Hold && !input.Fullscreen)
+        if (preferences.CacheIconArtwork && shell is NativeTaskbar)
         {
-            cachedArtwork ??= new TaskbarArtworkCache(original);
-            if (cachedArtwork.Present(map.Brightness, now, alpha == 255))
+            if (cachedArtwork?.Present(map.Brightness, now) == true)
             {
-                // A stable live-background layer covers the native bar. It
-                // remains fully opaque so PrintWindow can refresh its art.
-                ApplyOpacity(255);
-                gradient?.Dispose();
-                gradient = null;
+                // One alpha step keeps Explorer hit-testable through the
+                // artwork. Windows resumes native painting during interaction.
+                ApplyOpacity(1);
                 return;
             }
-        }
-        if (target == 0)
+            // Until a complete native frame is available, use Windows'
+            // uniform fade. Copying the desktop would change its HDR colors.
             cachedArtwork?.Hide();
-        if (preferences.LocalTaskbarFade && shell is NativeTaskbar && !input.Fullscreen)
-            gradient ??= new TaskbarGradient(original);
+            ApplyOpacity(target);
+            return;
+        }
         if (gradient is not null)
         {
             if (!gradient.Update(local ? map : null))
@@ -234,8 +290,19 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             if (local && !gradient.Ready && input.Pointer?.Y < original.Dock.Top)
                 target = 0;
         }
-        if (ApplyOpacity(target))
-            cachedArtwork?.Hide();
+        ApplyOpacity(target);
+    }
+
+    private void WarmArtwork(TaskbarSnapshot snapshot, long now, bool canCapture, bool refreshWhileDimmed = false)
+    {
+        if (!preferences.CacheIconArtwork || shell is not NativeTaskbar)
+            return;
+        if (cachedArtwork?.Matches(snapshot) != true)
+        {
+            cachedArtwork?.Dispose();
+            cachedArtwork = new TaskbarArtworkCache(snapshot);
+        }
+        cachedArtwork.Warm(now, canCapture, refreshWhileDimmed);
     }
 
     private bool ApplyOpacity(byte target)
@@ -286,6 +353,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     {
         timer?.Dispose();
         timer = null;
+        starting = null;
         suspended = null;
         recheck = resumeAt = resumeDeadline = lastShellRetry = 0;
         return Release();
@@ -294,12 +362,15 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private string? Release(bool suspend = false)
     {
         map.Reset();
-        cachedArtwork?.Dispose();
-        cachedArtwork = null;
         if (suspend)
+        {
+            cachedArtwork?.Hide();
             gradient?.Hide();
+        }
         else
         {
+            cachedArtwork?.Dispose();
+            cachedArtwork = null;
             gradient?.Dispose();
             gradient = null;
         }
