@@ -66,7 +66,7 @@ internal static partial class Integration
         Check(!FadeSettings.Load(cachePath, display, 1).CacheIconArtwork, "New profiles must leave cached artwork off.");
         using var settings = new SettingsForm(new FadePreferences(1), display,
             changed => FadeSettings.Save(cachePath, changed, display));
-        var toggle = settings.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single();
+        var toggle = settings.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single(box => box.Text.StartsWith("Cache"));
         Check(!toggle.Checked, "Cached artwork was enabled by default.");
         toggle.Checked = true;
         Check(FadeSettings.Load(cachePath, display, 1) == options, "Toggling on did not persist.");

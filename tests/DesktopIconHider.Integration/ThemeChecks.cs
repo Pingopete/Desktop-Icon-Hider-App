@@ -10,6 +10,14 @@ internal static partial class Integration
     {
         const BindingFlags inside = BindingFlags.Instance | BindingFlags.NonPublic;
         string file = path + ".theme.json";
+        // Never the real startup entry.
+        string home = @"Software\DesktopIconHider.Test" + Environment.ProcessId;
+        StartupApps.Root = home;
+        try { CheckTheme(); }
+        finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(home, throwOnMissingSubKey: false); }
+
+        void CheckTheme()
+        {
         Size display = new(3840, 2160);
         File.WriteAllText(file, """{"Multiplier":2.5}""");
         Check(FadeSettings.Load(file, display, 1).Theme == ThemeChoice.Windows, "Older profiles must follow Windows.");
@@ -41,13 +49,17 @@ internal static partial class Integration
             }
 
             Expect(ThemeChoice.Windows, "start");
+            var close = (Button)settings.CancelButton!;
+            Rectangle corner = settings.RectangleToClient(close.RectangleToScreen(close.ClientRectangle));
+            Check(close.Width == close.Height && corner.Top < 30 && settings.ClientSize.Width - corner.Right < 30, $"The X is not a square in the top right corner: {corner}.");
+            Check(settings.ActiveControl is TrackBar { AccessibleName: "Fade radius" }, $"Settings starts on {settings.ActiveControl?.AccessibleName}.");
             Check(settings.Height <= settings.LogicalToDeviceUnits(680), $"Settings is too high for a 1080p screen at 150%: {settings.Height}.");
             foreach (ThemeChoice choice in new[] { ThemeChoice.Dark, ThemeChoice.Light, ThemeChoice.Dark, ThemeChoice.Windows })
             {
                 themes.DropDownItems.OfType<ToolStripMenuItem>().Single(item => item.Tag is ThemeChoice tag && tag == choice).PerformClick();
                 Expect(choice, "menu");
             }
-            settings.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single().Checked = true;
+            settings.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single(box => box.Text.StartsWith("Cache")).Checked = true;
             foreach (ThemeChoice choice in new[] { ThemeChoice.Light, ThemeChoice.Dark })
             {
                 list.SelectedIndex = (int)choice;
@@ -70,9 +82,32 @@ internal static partial class Integration
                 menu.Close();
             }
             Check(FadeSettings.Load(file, display, 1).TailMilliseconds == 200, "The tail was lost with the theme.");
+            var startup = settings.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<CheckBox>().Single(box => box.Text == "Start with Windows");
+            using (var root = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(home))
+            {
+                byte State() => ((byte[])root.OpenSubKey(@"Explorer\StartupApproved\Run")!.GetValue("Desktop Icon Hider")!)[0];
+                string? Entry() => root.OpenSubKey("Run")?.GetValue("Desktop Icon Hider") as string;
+                Check(!startup.Checked, "Start with Windows was on without an entry.");
+                startup.Checked = true;
+                Check(startup.Checked && StartupApps.Enabled && Entry() == $"\"{Environment.ProcessPath}\"" && State() == 2, "Start with Windows did not register this copy.");
+                startup.Checked = false;
+                Check(!startup.Checked && !StartupApps.Enabled && Entry() is not null && State() == 3, "Switching off must keep the entry in the list of Windows.");
+                string installed = $"\"{Path.Combine(Environment.SystemDirectory, "notepad.exe")}\"";
+                root.CreateSubKey("Run").SetValue("Desktop Icon Hider", installed);
+                Check(!StartupApps.Enabled, "An update of the entry switched it on again.");
+                startup.Checked = true;
+                Check(Entry() == installed && StartupApps.Enabled, "Switching on replaced the entry of the installed copy.");
+                root.DeleteSubKeyTree("Explorer");
+                Check(StartupApps.Enabled, "A new installation starts with Windows.");
+                root.CreateSubKey("Run").SetValue("Desktop Icon Hider", @"""C:\gone\DesktopIconHider.exe""");
+                Check(!StartupApps.Enabled && StartupApps.Set(true) && Entry() == $"\"{Environment.ProcessPath}\"", "An entry for a missing copy was kept.");
+            }
+            close.PerformClick();
+            Check(typeof(HiderContext).GetField("settings", inside)!.GetValue(context) is null, "The X did not close Settings.");
         }
         File.Delete(file);
-        report.AppendLine("PASS: the theme follows Windows or the choice in the menu and settings, and is saved.");
+        }
+        report.AppendLine("PASS: Start with Windows uses the entry and switch of Startup Apps. The theme follows Windows or the choice in the menu and settings, and is saved.");
 
         static void Save(Control control, string file)
         {

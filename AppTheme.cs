@@ -66,15 +66,6 @@ internal static class AppTheme
             {
                 switch (control)
                 {
-                    case Button button:
-                        button.FlatStyle = dark ? FlatStyle.Flat : FlatStyle.Standard;
-                        button.BackColor = dark ? Field : Color.Empty;
-                        button.FlatAppearance.BorderColor = dark ? Border : Color.Empty;
-                        button.FlatAppearance.MouseOverBackColor = dark ? Hover : Color.Empty;
-                        button.UseVisualStyleBackColor = !dark;
-                        if (!dark) // a flat button is higher, and an automatic size only grows
-                            button.Size = button.LogicalToDeviceUnits(new Size(75, 23));
-                        break;
                     case IThemed themed:
                         themed.Dark = dark;
                         break;
@@ -137,6 +128,52 @@ internal static class AppTheme
 internal interface IThemed
 {
     bool Dark { set; }
+}
+
+// A square with an X, in place of the title bar's own.
+internal sealed class CloseButton : Button, IThemed
+{
+    private bool dark, hot;
+
+    internal CloseButton()
+    {
+        AccessibleName = "Close";
+        Size = new Size(26, 26);
+    }
+
+    public bool Dark
+    {
+        set
+        {
+            dark = value;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        hot = true;
+        base.OnMouseEnter(e);
+        Invalidate();
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        hot = false;
+        base.OnMouseLeave(e);
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.Clear(hot ? dark ? AppTheme.Hover : SystemColors.ControlLight : dark ? AppTheme.Field : SystemColors.Control);
+        using (var edge = new Pen(Focused && ShowFocusCues ? AppTheme.Accent : dark ? AppTheme.Border : SystemColors.ControlDark))
+            e.Graphics.DrawRectangle(edge, 0, 0, Width - 1, Height - 1);
+        float unit = DeviceDpi / 96f, x = (Width - 1) / 2f, y = (Height - 1) / 2f, arm = 4.5f * unit;
+        Color ink = dark ? AppTheme.Text : SystemColors.ControlText;
+        AppTheme.DrawLines(e.Graphics, ink, 1.4f * unit, new(x - arm, y - arm), new(x + arm, y + arm));
+        AppTheme.DrawLines(e.Graphics, ink, 1.4f * unit, new(x - arm, y + arm), new(x + arm, y - arm));
+    }
 }
 
 internal sealed class ThemedCheckBox : CheckBox, IThemed

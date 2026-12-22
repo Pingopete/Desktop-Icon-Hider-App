@@ -75,6 +75,7 @@ internal sealed class SettingsForm : Form
         Width = 275,
         Items = { "Use Windows setting", "Light", "Dark" }
     };
+    private readonly ThemedCheckBox startup = new() { Text = "Start with Windows", AutoSize = true, Margin = new Padding(3, 14, 3, 0) };
     private ComboBox? taskbarMode;
     private Label? taskbarStatus;
     private bool updatingTaskbar;
@@ -107,7 +108,22 @@ internal sealed class SettingsForm : Form
             Padding = new Padding(16),
             ColumnCount = 1
         };
-        content.Controls.Add(new Label { Text = Text, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(3, 0, 3, 14) });
+        var title = new Label { Text = Text, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Anchor = AnchorStyles.Left };
+        var close = new CloseButton { Anchor = AnchorStyles.Right, Margin = new Padding(3, 0, 3, 0) };
+        close.Click += (_, _) => Close();
+        var header = new TableLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Margin = new Padding(0, 0, 0, 10),
+            ColumnCount = 2,
+            RowCount = 1,
+            ColumnStyles = { new ColumnStyle(SizeType.Percent, 100), new ColumnStyle() }
+        };
+        header.Controls.Add(title, 0, 0);
+        header.Controls.Add(close, 1, 0);
+        content.Controls.Add(header);
         content.Controls.Add(new Label { Text = "Fade radius", AutoSize = true });
         content.Controls.Add(radiusSlider);
         content.Controls.Add(radiusValue);
@@ -136,7 +152,6 @@ internal sealed class SettingsForm : Form
             Publish();
         };
         content.Controls.Add(cacheArtwork);
-        content.Controls.Add(saveStatus);
         if (toggleTaskbar is not null)
         {
             content.Controls.Add(new Label { Text = "Taskbar", AutoSize = true, Margin = new Padding(3, 14, 3, 3) });
@@ -191,11 +206,19 @@ internal sealed class SettingsForm : Form
             if (IsHandleCreated)
                 BeginInvoke(() => Restyle());
         };
-        var close = new Button { Text = "Close", AutoSize = true, Anchor = AnchorStyles.Right };
-        close.Click += (_, _) => Close();
-        content.Controls.Add(close);
+        startup.Checked = StartupApps.Enabled;
+        startup.CheckedChanged += (_, _) =>
+        {
+            if (startup.Checked == StartupApps.Enabled)
+                return;
+            ShowSaved(StartupApps.Set(startup.Checked));
+            startup.Checked = StartupApps.Enabled;
+        };
+        content.Controls.Add(startup);
+        content.Controls.Add(saveStatus);
+        header.TabIndex = content.Controls.Count; // after the settings
         Controls.Add(content);
-        foreach (Control handle in content.Controls.OfType<Label>().Prepend<Control>(content))
+        foreach (Control handle in content.Controls.OfType<Label>().Concat<Control>([content, header, title]))
             handle.MouseDown += (_, mouse) =>
             {
                 handle.Capture = false;
@@ -280,6 +303,13 @@ internal sealed class SettingsForm : Form
         AppTheme.Apply(this, content, dark);
     }
 
+    // Startup Apps in Windows can change it too.
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        startup.Checked = StartupApps.Enabled;
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
@@ -325,8 +355,13 @@ internal sealed class SettingsForm : Form
     private void Publish()
     {
         UpdateLabels();
-        saveStatus.Text = change(preferences) ? "" : "Windows could not save these settings.";
-        saveStatus.Visible = saveStatus.Text != "";
+        ShowSaved(change(preferences));
+    }
+
+    private void ShowSaved(bool saved)
+    {
+        saveStatus.Text = saved ? "" : "Windows could not save these settings.";
+        saveStatus.Visible = !saved;
     }
 
     private void UpdateLabels()

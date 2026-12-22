@@ -356,7 +356,7 @@ internal static partial class Integration
             var mode = ModeFor(settings);
             var panel = settings.Controls.OfType<TableLayoutPanel>().Single();
             Check(mode.SelectedIndex == 0 && changes.Count == 0 && mode.Items.Count == 3 &&
-                panel.Controls.OfType<TrackBar>().Count() == 5 && panel.Controls.OfType<CheckBox>().Count() == 1,
+                panel.Controls.OfType<TrackBar>().Count() == 5 && panel.Controls.OfType<CheckBox>().Count() == 2,
                 "Expected one taskbar mode picker and five shared sliders.");
             mode.SelectedIndex = 1;
             Check(!File.ReadAllText(path).Contains("TaskbarReach"), "Obsolete taskbar distance persisted.");
