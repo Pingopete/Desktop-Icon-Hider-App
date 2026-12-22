@@ -1,27 +1,61 @@
 namespace DesktopIconHider;
 
-internal readonly record struct TaskbarInput(Point? Pointer, bool Hold, bool Fullscreen, bool OverApp = false);
+// FocusedIdle is the time since any input while the bar only has keyboard focus.
+internal readonly record struct TaskbarInput(Point? Pointer, bool Hold, bool Fullscreen, bool OverApp = false,
+    long? FocusedIdle = null);
 
+// Off: the user turned it off. Waiting: Windows owns an untouched bar, and we
+// try again on a schedule. Leased: every tick makes the bar match what we want.
+// Only the user can leave this for Off. Trouble always ends in Waiting.
 internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalPath, string guardArgument,
     Func<TaskbarSnapshot, TaskbarInput> readInput) : IDisposable
 {
+    private enum State { Off, Waiting, Leased }
+    private static readonly int[] Backoff = [300, 600, 1200, 2500, 5000];
+
+    private readonly TaskbarFadeMap map = new();
+    private FadePreferences preferences = new(1);
     private FrameClock? timer;
+    private State state;
+
+    // Waiting
+    private TaskbarSnapshot? candidate;
+    private long nextTry, warmupDeadline;
+    private int attempt;
+    private TaskbarWatchdog? failedGuard;
+    private long guardRetry;
+    private TaskbarSnapshot? fullscreenFor;
+
+    // Leased
     private TaskbarLease? lease;
-    private TaskbarLease? suspended;
-    private TaskbarSnapshot? starting;
     private TaskbarWatchdog? watchdog;
-    private long warmupDeadline;
-    private long recheck;
-    private long resumeAt;
-    private long resumeDeadline;
-    private long lastShellRetry;
+    private byte alpha;
+    private bool covered, parked;
+    private long leasedAt, nextLayout;
+    private Retry styleRetry, alphaRetry, dockRetry, raiseRetry;
+    private Task<TaskbarSnapshot?>? layout;
+    private int layoutMisses;
+    private ITaskbarStrip? strip;
+    private TaskbarSnapshot? stripFor;
+    private ITaskbarGradient? gradient;
+    private TaskbarSnapshot? gradientFor;
+    private int gradientFailures;
+    private long gradientRetry;
+    private long lookChangedAt;
     private long lastPointerMotion;
     private Point? lastPointer;
-    private byte alpha = 255;
-    private FadePreferences preferences = new(1);
-    private TaskbarGradient? gradient;
-    private TaskbarArtworkCache? cachedArtwork;
-    private readonly TaskbarFadeMap map = new();
+    private string traced = "";
+    private long badSince;
+    private bool badReported;
+
+    internal string Status { get; private set; } = "";
+    internal bool Active => state != State.Off;
+    internal bool Suspended => state == State.Waiting;
+    internal bool HasCachedArtwork => strip?.HasArtwork == true;
+    internal event Action? StatusChanged;
+
+    internal TaskbarFadeController() :
+        this(new NativeTaskbar(), TaskbarWatchdog.JournalPath, "--restore-taskbar", TaskbarInputReader.ForDesktop()) { }
 
     internal void Configure(FadePreferences value)
     {
@@ -29,364 +63,460 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             map.Reset();
         preferences = value;
         if (!preferences.CacheIconArtwork)
-        {
-            cachedArtwork?.Dispose();
-            cachedArtwork = null;
-        }
-        if (!preferences.LocalTaskbarFade || preferences.CacheIconArtwork)
-        {
-            gradient?.Dispose();
-            gradient = null;
-        }
+            DropStrip();
+        if (preferences.CacheIconArtwork || !preferences.LocalTaskbarFade)
+            DropGradient();
     }
-
-    internal TaskbarFadeController() : this(new NativeTaskbar(), TaskbarWatchdog.JournalPath, "--restore-taskbar", DesktopReader())
-    {
-    }
-
-    internal static Func<TaskbarSnapshot, TaskbarInput> DesktopReader()
-    {
-        var coverage = new DesktopCoverage(includeMaximized: false);
-        return snapshot =>
-        {
-            nint foreground = Native.GetForegroundWindow();
-            bool covered = coverage.IsCovered(snapshot.Primary.Bounds, foreground, Environment.TickCount64);
-            Point? pointer = Native.GetCursorPos(out Point position) ? position : null;
-            bool overApp = pointer.HasValue && NativeTaskbar.PointerOverApp(snapshot, position, foreground);
-            bool taskbarClick = pointer is Point point && snapshot.Dock.Contains(point) &&
-                (Native.GetAsyncKeyState(1) < 0 || Native.GetAsyncKeyState(2) < 0) && ShellCoverage.IsOverPrimaryTaskbar(point);
-            return new(pointer, taskbarClick || NativeTaskbar.HoldVisible(snapshot.Window, foreground), covered, overApp);
-        };
-    }
-
-    internal bool Active => lease is not null || starting is not null || Suspended;
-    internal bool HasCachedArtwork => cachedArtwork?.HasArtwork == true;
-    internal bool Suspended => suspended is not null;
-    internal event Action<string>? Stopped;
-    internal event Action? SuspensionChanged;
 
     internal bool Recover() => TaskbarWatchdog.RecoverAbandoned(journalPath, shell);
 
-    internal string? Toggle(bool enabled) => enabled ? Start() : Stop();
-
-    private string? Start()
+    internal string? Toggle(bool enabled)
     {
-        if (Active)
+        if (enabled == Active)
             return null;
-        if (!Recover())
-            return "A previous taskbar change still needs recovery. Windows taskbar fading is unavailable.";
-        if (shell.Read() is not { CanLease: true } original)
-            return "Taskbar fading requires the native bottom taskbar with no conflicting appbar or secondary taskbar.";
-        if (readInput(original).Fullscreen)
-        {
-            suspended = new TaskbarLease(shell, original);
-            WarmArtwork(original, Environment.TickCount64, canCapture: true);
-        }
-        else if (preferences.CacheIconArtwork && shell is NativeTaskbar)
-        {
-            // Capture Explorer at its native brightness, before leasing and
-            // dimming it. The first hover never triggers initialization.
-            long now = Environment.TickCount64;
-            starting = original;
-            warmupDeadline = now + 1000;
-            WarmArtwork(original, now, canCapture: true);
-        }
-        else if (Acquire(original) is { } error)
-            return error;
-
-        timer = new FrameClock { Interval = Suspended ? 150 : 16 };
+        if (!enabled)
+            return Stop();
+        attempt = 0;
+        guardRetry = 0;
+        fullscreenFor = null;
+        Wait("Starting", Environment.TickCount64, delay: 0);
+        timer = new FrameClock { Interval = 16 };
         timer.Tick += (_, _) => Update();
         timer.Start();
         return null;
     }
 
-    private string? Acquire(TaskbarSnapshot original)
+    // Explorer restart, display, power and foreground events call this. It
+    // only brings the next check forward and never acts by itself.
+    internal void Recheck()
     {
-        watchdog = TaskbarWatchdog.Start(original, journalPath, guardArgument);
-        if (watchdog is null)
-            return "Windows could not start the taskbar recovery process.";
+        nextLayout = 0;
+        fullscreenFor = null;
+        if (state != State.Waiting)
+            return;
+        attempt = Math.Min(attempt, 1);
+        nextTry = Math.Min(nextTry, Environment.TickCount64 + 150);
+    }
 
-        lease = new TaskbarLease(shell, original);
-        if (lease.Acquire(() => watchdog.Healthy) is { } error)
-            return Release() ?? error;
+    // The theme or accent changed. Take a new picture once Explorer has repainted.
+    internal void LookChanged() => lookChangedAt = Environment.TickCount64;
 
-        alpha = 0;
-        recheck = 0;
-        return null;
+    internal string Diagnose()
+    {
+        TaskbarSnapshot? snapshot = lease?.Original ?? shell.Read();
+        return $"{state}: {Status}; alpha {alpha}; artwork {HasCachedArtwork}; covered {covered}; attempt {attempt}" +
+            (snapshot is null ? "; no taskbar" : Environment.NewLine + shell.Describe(snapshot));
     }
 
     private void Update()
     {
         long now = Environment.TickCount64;
-        if (starting is { } preparing)
+        if (lookChangedAt != 0 && now - lookChangedAt > 1500)
         {
-            WarmArtwork(preparing, now, canCapture: true);
-            if (preferences.CacheIconArtwork && !HasCachedArtwork && now < warmupDeadline)
-                return;
-            starting = null;
-            if (readInput(preparing).Fullscreen)
-            {
-                suspended = new TaskbarLease(shell, preparing);
-                timer!.Interval = 150;
-                SuspensionChanged?.Invoke();
-                return;
-            }
-            if (Acquire(preparing) is { } error)
-            {
-                StopWithStatus(error);
-                return;
-            }
+            lookChangedAt = 0;
+            DropStrip();
         }
-        if (suspended is { } waiting)
+        if (state == State.Waiting && now >= nextTry)
+            TryLease(now);
+        else if (state == State.Leased)
+            Maintain(now);
+    }
+
+    private void TryLease(long now)
+    {
+        // A covering app needs only the cheap check. The full read asks Explorer.
+        if (fullscreenFor is { } paused)
         {
-            // A covering app keeps the effect suspended, but does not prevent
-            // reading Explorer's unmodified taskbar for the next desktop visit.
-            WarmArtwork(waiting.Original, now, canCapture: !HasCachedArtwork);
-            if (readInput(waiting.Original).Fullscreen)
+            if (readInput(paused).Fullscreen)
             {
-                resumeAt = resumeDeadline = 0;
+                WarmStrip(paused, now, true, false);
+                nextTry = now + 150;
                 return;
             }
-            // Explorer can hide or move the appbar briefly during Win+D.
-            // Keep Windows in control until the original lease is safe again.
-            if (resumeAt == 0)
-            {
-                resumeAt = now + 300;
-                resumeDeadline = now + 2100;
-            }
-            if (now < resumeAt)
-                return;
-            if (shell.Read() is not { } snapshot || !waiting.CanResume(snapshot))
-            {
-                if (now >= resumeDeadline)
-                    StopWithStatus("Windows changed the taskbar or display layout. Re-enable fading in Settings.");
-                return;
-            }
-            suspended = null;
-            if (Acquire(snapshot) is { } error)
-            {
-                if (now < resumeDeadline && !File.Exists(journalPath))
-                {
-                    suspended = waiting;
-                    resumeAt = now + 150;
-                }
-                else
-                {
-                    StopWithStatus(error);
-                }
-                return;
-            }
-            resumeAt = resumeDeadline = 0;
-            SuspensionChanged?.Invoke();
+            fullscreenFor = null;
+        }
+        if (failedGuard is { Healthy: true })
+        {
+            Wait("Restoring the taskbar", now, 150);
+            return;
+        }
+        // Without a taskbar, recovery cannot succeed either.
+        if (shell.Read() is null)
+        {
+            Wait("Explorer's taskbar is not ready", now);
+            return;
+        }
+        // No lease is held here, so a record of this process is a finished one.
+        if (!TaskbarWatchdog.RecoverAbandoned(journalPath, shell, ownLeaseEnded: true))
+        {
+            Wait("A previous taskbar change still needs recovery", Environment.TickCount64);
+            return;
+        }
+        failedGuard?.Dispose();
+        failedGuard = null;
+        if (shell.Read() is not { } next)
+        {
+            Wait("Explorer's taskbar is not ready", now);
+            return;
+        }
+        if (!next.CanLease)
+        {
+            candidate = null;
+            Wait(next.Conflict ? "Another taskbar or appbar is active" : "Waiting for a bottom taskbar on the primary display", now);
+            return;
+        }
+        if (readInput(next).Fullscreen)
+        {
+            fullscreenFor = next;
+            WarmStrip(next, now, true, false);
+            Wait("Paused for a fullscreen app", now, 150);
+            return;
+        }
+        if (candidate?.SameLayout(next) != true)
+        {
+            candidate = next;
+            warmupDeadline = now + 1000;
+            Wait("Checking the taskbar", now, 150);
+            WarmStrip(next, now, true, false);
+            return;
+        }
+        // Capture Explorer at its native brightness before dimming it.
+        WarmStrip(next, now, true, false);
+        if (strip is { HasArtwork: false } && now < warmupDeadline)
+        {
+            nextTry = now + 16;
+            return;
+        }
+        if (now < guardRetry)
+        {
+            nextTry = guardRetry; // Recheck must not bring a blocking start forward.
+            return;
+        }
+        watchdog = TaskbarWatchdog.Start(next, journalPath, guardArgument);
+        if (watchdog is null)
+        {
+            guardRetry = Environment.TickCount64 + 10000;
+            Wait("The taskbar recovery process did not start", Environment.TickCount64, 10000);
+            return;
+        }
+        lease = new TaskbarLease(shell, next);
+        if (lease.Acquire(() => watchdog.Healthy) is { } error)
+        {
+            Lose(error);
+            return;
+        }
+        now = Environment.TickCount64;
+        state = State.Leased;
+        alpha = 0;
+        covered = parked = false;
+        layout = null;
+        layoutMisses = 0;
+        leasedAt = now;
+        nextLayout = now + 2000;
+        styleRetry = alphaRetry = dockRetry = raiseRetry = default;
+        badSince = 0;
+        badReported = false;
+        TaskbarLog.Write($"leased {next.Window.Handle:X} pid {next.Window.ProcessId} dock {next.Dock} autohide {next.AppBarState} " +
+            string.Join(' ', next.Displays.Select(d => $"display {d.Handle:X} {d.Bounds}")));
+        SetStatus("Active");
+    }
+
+    private void Maintain(long now)
+    {
+        TaskbarSnapshot original = lease!.Original;
+        if (now - leasedAt > 5000)
+            attempt = 0;
+        if (shell.Observe(original.Window) is not { } bar)
+        {
+            Lose("Explorer replaced the taskbar");
+            return;
+        }
+        if (watchdog?.Healthy != true)
+        {
+            Lose("The taskbar recovery process stopped");
+            return;
+        }
+        if (LayoutChanged(original, now) is { } change)
+        {
+            Lose(change);
+            return;
         }
 
-        if (lease is not { } current)
-            return;
-        TaskbarSnapshot original = current.Original;
         TaskbarInput input = readInput(original);
-        // A native auto-hidden bar already leaves the full screen available.
-        // Give it back during fullscreen use without losing the session opt-in.
-        if (input.Fullscreen && (original.AppBarState & TaskbarSnapshot.AutoHide) != 0)
-        {
-            Suspend(current);
-            return;
-        }
-        if (alpha != 0 && !current.EnsureDocked())
-        {
-            RetryShell("Windows could not keep the taskbar in its display area.");
-            return;
-        }
-        if (now >= recheck)
-        {
-            recheck = now + 300;
-            if (watchdog?.Healthy != true)
-            {
-                StopWithStatus("The taskbar recovery process stopped.");
-                return;
-            }
-            if (!current.Validate(alpha))
-            {
-                RetryShell("Windows changed the taskbar or screen layout.");
-                return;
-            }
-        }
-
         if (input.Pointer != lastPointer)
         {
             lastPointer = input.Pointer;
             lastPointerMotion = now;
         }
-
-        byte target;
-        if (input.OverApp || input.Fullscreen)
+        covered = input.Fullscreen;
+        var (target, local) = Target(input, original, now);
+        if (!covered || target != 0)
+            parked = false;
+        else if (!parked && alpha == 0)
         {
-            map.Reset();
-            target = 0;
+            shell.RestorePosition(original.Window, original.Hidden, wait: false); // where Windows keeps it. Once.
+            parked = true;
         }
-        else if (input.Hold)
+
+        // 1. Our layered style and our alpha are on the bar.
+        if (!bar.Layered || bar.Alpha is null)
         {
-            map.Reset();
-            target = 255;
+            if (styleRetry.Due(now))
+            {
+                Trace($"repair layered style (ex={bar.ExtendedStyle:X})");
+                if (bar.Layered || shell.SetLayered(original.Window, bar.ExtendedStyle, true))
+                    shell.SetAlpha(original.Window, alpha);
+            }
+            if (styleRetry.Since != 0 && now - styleRetry.Since > 5000)
+                Lose("Explorer keeps removing the taskbar opacity");
+            return;
+        }
+        styleRetry.Good(now);
+        if (bar.Alpha != alpha)
+        {
+            if (alphaRetry.Due(now))
+            {
+                Trace($"repair alpha {bar.Alpha} -> {alpha}");
+                shell.SetAlpha(original.Window, alpha);
+            }
         }
         else
+            alphaRetry.Good(now);
+
+        // 2. A bar that should be seen is in its dock and in front. The artwork
+        // does not move with Explorer's slide, so only the front matters to it.
+        bool placed = true;
+        if (target != 0)
         {
-            var radius = FadeSettings.Radius(preferences.Multiplier, original.Primary.Bounds.Size, preferences.FullyVisibleReach);
-            map.Sample(original.Dock, input.Pointer, radius, preferences.LocalTaskbarFade, preferences.TailMilliseconds,
-                preferences.IdleFadeMilliseconds, now, preferences.SmoothingMilliseconds);
-            target = map.Peak;
+            if (original.Hidden != original.Dock && bar.Bounds != original.Dock)
+            {
+                if (dockRetry.Due(now))
+                    shell.EnsureDocked(original.Window, original.Dock);
+            }
+            else
+                dockRetry.Good(now);
+            if (!bar.InFront)
+            {
+                placed = false;
+                if (raiseRetry.Due(now))
+                {
+                    if (raiseRetry.Attempts <= 3)
+                        Trace($"raise bar (ex={bar.ExtendedStyle:X}, attempt {raiseRetry.Attempts})");
+                    shell.Raise(original.Window);
+                }
+            }
+            else
+                raiseRetry.Good(now);
         }
-        // Keep the startup capture. Maintenance is only useful while the bar
-        // is visible, and should not ask Explorer to paint during a sweep.
+
+        // 3. The bar is only made transparent while its artwork is confirmed over it.
         bool refresh = target != 0 && now - lastPointerMotion >= 250;
-        WarmArtwork(original, now, canCapture: alpha == 255 && refresh, refreshWhileDimmed: refresh);
-        bool local = preferences.LocalTaskbarFade && target != 0 && !input.Hold && !input.Fullscreen;
-        timer!.Interval = local || target is > 0 and < 255 ? 8 : 16;
-        if (preferences.LocalTaskbarFade && !preferences.CacheIconArtwork && shell is NativeTaskbar && !input.Fullscreen)
-            gradient ??= new TaskbarGradient(original);
-        if (target == 0)
-        {
-            cachedArtwork?.Hide();
-            if (gradient?.Update(null) == false)
-            {
-                StopWithStatus("Taskbar gradient unavailable. Select Whole bar to fade the entire taskbar.");
-                return;
-            }
-            ApplyOpacity(0);
-            return;
-        }
-        if (input.Hold || (!preferences.LocalTaskbarFade && target == 255))
-        {
-            if (ApplyOpacity(target))
-            {
-                cachedArtwork?.Hide();
-                gradient?.Hide();
-            }
-            return;
-        }
-        if (preferences.CacheIconArtwork && shell is NativeTaskbar)
-        {
-            if (cachedArtwork?.Present(map.Brightness, now) == true)
-            {
-                // One alpha step keeps Explorer hit-testable through the
-                // artwork. Windows resumes native painting during interaction.
-                ApplyOpacity(1);
-                return;
-            }
-            // Until a complete native frame is available, use Windows'
-            // uniform fade. Copying the desktop would change its HDR colors.
-            cachedArtwork?.Hide();
-            ApplyOpacity(target);
-            return;
-        }
-        if (gradient is not null)
-        {
-            if (!gradient.Update(local ? map : null))
-            {
-                StopWithStatus("Taskbar gradient unavailable. Select Whole bar to fade the entire taskbar.");
-                return;
-            }
-            // Avoid flashing a full-width taskbar as the profile loads. Keep
-            // shell menus and direct visits to the dock immediately usable.
-            if (local && !gradient.Ready && input.Pointer?.Y < original.Dock.Top)
-                target = 0;
-        }
-        ApplyOpacity(target);
+        WarmStrip(original, now, alpha == 255 && refresh, refresh);
+        timer!.Interval = target == 0 ? 16 : 8;
+        bool artwork = target != 0 && local && placed && strip?.Present(map.Brightness, now) == true;
+        if (!artwork)
+            strip?.Hide();
+        byte shown = artwork ? (byte)1 : WithGradient(original, target, local && placed, input, now);
+        Apply(original, shown);
+        Report(original, now, target != 0 && !(placed && alpha == shown && (artwork || bar.Bounds == original.Dock)));
+        TraceState($"{(covered ? "covered " : "")}{(input.Hold ? "hold " : "")}{(input.OverApp ? "overapp " : "")}" +
+            $"{(target == 0 ? "hidden" : artwork ? "strip" : "native")}{(target != 0 && !placed ? " UNPLACED" : "")}");
     }
 
-    private void WarmArtwork(TaskbarSnapshot snapshot, long now, bool canCapture, bool refreshWhileDimmed = false)
+    // Explorer has one opacity for the whole bar. Without cached artwork, live
+    // layers dim its sides. If they fail, the whole bar fades evenly instead.
+    private byte WithGradient(TaskbarSnapshot original, byte target, bool local, TaskbarInput input, long now)
     {
-        if (!preferences.CacheIconArtwork || shell is not NativeTaskbar)
-            return;
-        if (cachedArtwork?.Matches(snapshot) != true)
+        if (preferences.CacheIconArtwork || !preferences.LocalTaskbarFade || state != State.Leased)
+            return target;
+        if (gradient is not null && (gradientFor!.Window != original.Window || gradientFor.Dock != original.Dock))
+            DropGradient();
+        if (gradient is null && now >= gradientRetry && !input.Fullscreen)
         {
-            cachedArtwork?.Dispose();
-            cachedArtwork = new TaskbarArtworkCache(snapshot);
+            gradient = shell.OpenGradient(original);
+            gradientFor = original;
         }
-        cachedArtwork.Warm(now, canCapture, refreshWhileDimmed);
+        if (gradient is null)
+            return target;
+        if (!gradient.Update(local && target != 0 ? map : null))
+        {
+            DropGradient();
+            gradientRetry = now + Math.Min(60000, 1000 << Math.Min(gradientFailures++, 6));
+            Trace($"gradient failed {gradientFailures} times");
+            return target;
+        }
+        if (!gradient.Ready)
+            // Avoid flashing the full width while the layers load, except on the bar itself.
+            return local && input.Pointer?.Y < original.Dock.Top ? (byte)0 : target;
+        if (target != 0)
+            gradientFailures = 0;
+        return target;
     }
 
-    private bool ApplyOpacity(byte target)
+    // Every correction has had time to work and the bar is still wrong. Record
+    // once what is on the screen, so the cause can be found afterwards.
+    private void Report(TaskbarSnapshot original, long now, bool bad)
     {
-        if (target == alpha)
+        if (!bad)
+        {
+            if (badReported)
+                Trace($"picture correct again after {now - badSince} ms");
+            badSince = 0;
+            badReported = false;
+        }
+        else if (badSince == 0)
+            badSince = now;
+        else if (!badReported && now - badSince > 500)
+        {
+            badReported = true;
+            Trace("BAD PICTURE " + shell.Describe(original));
+        }
+    }
+
+    // The one place that decides brightness. Local means the artwork may show it.
+    private (byte Target, bool Artwork) Target(TaskbarInput input, TaskbarSnapshot original, long now)
+    {
+        if (!input.Hold && (input.Fullscreen || input.OverApp))
+        {
+            map.Reset();
+            return (0, false);
+        }
+        // Keep sampling during clicks and menus, so the bar does not restart from black afterwards.
+        var radius = FadeSettings.Radius(preferences.Multiplier, original.Primary.Bounds.Size, preferences.FullyVisibleReach);
+        map.Sample(original.Dock, input.Pointer, radius, preferences.LocalTaskbarFade, preferences.TailMilliseconds,
+            preferences.IdleFadeMilliseconds, now, preferences.SmoothingMilliseconds);
+        byte focus = input.Hold ? (byte)255 : input.FocusedIdle is { } idle
+            ? IdleFade.Strength(idle, preferences.IdleFadeMilliseconds) : (byte)0;
+        return focus != 0 && focus >= map.Peak ? (focus, false) : (map.Peak, preferences.LocalTaskbarFade || map.Peak < 255);
+    }
+
+    // The full read asks Explorer and can take tens of milliseconds, so it runs elsewhere.
+    private string? LayoutChanged(TaskbarSnapshot original, long now)
+    {
+        if (layout is { IsCompleted: true } read)
+        {
+            layout = null;
+            TaskbarSnapshot? next = read.IsCompletedSuccessfully ? read.Result : null;
+            _ = read.Exception;
+            bool same = next?.SameLayout(original.WhileLeased) == true;
+            // An unanswered read says nothing about the layout. Give it about five seconds.
+            layoutMisses = same ? 0 : layoutMisses + (next is null ? 1 : 7);
+            nextLayout = now + (same ? 2000 : 250);
+            if (layoutMisses >= 20)
+                return "Windows changed the taskbar or display layout";
+        }
+        if (layout is null && now >= nextLayout)
+            layout = Task.Run(shell.Read);
+        return null;
+    }
+
+    private void Apply(TaskbarSnapshot original, byte value)
+    {
+        if (value != alpha && shell.SetAlpha(original.Window, value))
+            alpha = value;
+    }
+
+    private void WarmStrip(TaskbarSnapshot snapshot, long now, bool opaque, bool dimmed)
+    {
+        if (!preferences.CacheIconArtwork)
+            return;
+        if (stripFor is null || stripFor.Window != snapshot.Window || stripFor.Dock != snapshot.Dock)
+        {
+            DropStrip();
+            strip = shell.OpenStrip(snapshot);
+            stripFor = snapshot;
+        }
+        strip?.Warm(now, opaque, dimmed);
+    }
+
+    private void DropStrip()
+    {
+        strip?.Dispose();
+        strip = null;
+        stripFor = null;
+    }
+
+    private void DropGradient()
+    {
+        gradient?.Dispose();
+        gradient = null;
+        gradientFor = null;
+    }
+
+    private void Wait(string reason, long now, int? delay = null)
+    {
+        state = State.Waiting;
+        nextTry = now + (delay ?? Backoff[Math.Min(attempt++, Backoff.Length - 1)]);
+        if (timer is not null)
+            timer.Interval = 16;
+        SetStatus(reason);
+    }
+
+    private void Lose(string reason)
+    {
+        Trace("LOST: " + reason);
+        Release(wait: false);
+        candidate = null;
+        Wait(reason, Environment.TickCount64);
+    }
+
+    private bool Release(bool wait)
+    {
+        map.Reset();
+        strip?.Hide();
+        gradient?.Hide();
+        if (lease is not { } current)
             return true;
-        if (lease?.Apply(target) != true)
+        lease = null;
+        bool restored = current.Restore();
+        if (watchdog is { } guard)
         {
-            RetryShell("Windows stopped accepting taskbar opacity changes.");
-            return false;
+            watchdog = null;
+            restored = guard.Restored(restored, wait);
+            if (restored)
+                guard.Dispose();
+            else
+                failedGuard = guard;
         }
-        alpha = target;
-        return true;
-    }
-
-    private void RetryShell(string reason)
-    {
-        long now = Environment.TickCount64;
-        if (lease is not { } current || (lastShellRetry != 0 && now - lastShellRetry < 4000))
-        {
-            StopWithStatus(reason);
-            return;
-        }
-        lastShellRetry = now;
-        Suspend(current);
-    }
-
-    private void Suspend(TaskbarLease current)
-    {
-        if (Release(suspend: true) is { } error)
-        {
-            StopWithStatus(error);
-            return;
-        }
-        suspended = current;
-        resumeAt = resumeDeadline = 0;
-        timer!.Interval = 150;
-        SuspensionChanged?.Invoke();
-    }
-
-    private void StopWithStatus(string reason)
-    {
-        string? recoveryError = Stop();
-        Stopped?.Invoke(recoveryError ?? reason);
+        Trace($"released restored={restored}");
+        return restored;
     }
 
     private string? Stop()
     {
         timer?.Dispose();
         timer = null;
-        starting = null;
-        suspended = null;
-        recheck = resumeAt = resumeDeadline = lastShellRetry = 0;
-        return Release();
-    }
-
-    private string? Release(bool suspend = false)
-    {
-        map.Reset();
-        if (suspend)
-        {
-            cachedArtwork?.Hide();
-            gradient?.Hide();
-        }
-        else
-        {
-            cachedArtwork?.Dispose();
-            cachedArtwork = null;
-            gradient?.Dispose();
-            gradient = null;
-        }
-        if (lease is not { } current)
-            return null;
-
-        lease = null;
-        bool restored = current.Restore();
-        if (watchdog is { } guard)
-        {
-            restored = guard.Restored(restored);
-            guard.Dispose();
-            watchdog = null;
-        }
+        state = State.Off;
+        candidate = null;
+        bool restored = Release(wait: true);
+        DropStrip();
+        DropGradient();
+        SetStatus("Off");
         return restored ? null : "Windows changed the taskbar during recovery. The rollback record was kept.";
     }
 
-    public void Dispose() => Stop();
+    private void SetStatus(string text)
+    {
+        if (Status == text)
+            return;
+        Status = text;
+        Trace($"{state}: {text}");
+        StatusChanged?.Invoke();
+    }
+
+    private void TraceState(string text)
+    {
+        if (traced == text)
+            return;
+        traced = text;
+        Trace(text);
+    }
+
+    private static void Trace(string text) => TaskbarLog.Write(text);
+
+    public void Dispose()
+    {
+        if (state != State.Off || lease is not null)
+            Stop();
+    }
 }

@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <ApplicationManifest>..\..\app.manifest</ApplicationManifest>
     <OutputType>WinExe</OutputType>
     <StartupObject>Integration</StartupObject>
     <TargetFramework>net8.0-windows</TargetFramework>

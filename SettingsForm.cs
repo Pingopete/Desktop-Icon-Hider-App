@@ -60,7 +60,7 @@ internal sealed class SettingsForm : Form
     private ComboBox? taskbarMode;
     private Label? taskbarStatus;
     private bool updatingTaskbar;
-    private bool taskbarSuspended;
+    private string? taskbarWaiting;
     private Size display;
     private FadePreferences preferences;
     private bool updatingDisplay;
@@ -153,7 +153,7 @@ internal sealed class SettingsForm : Form
                 if (error is not null)
                     TaskbarStopped(error);
                 else
-                    ShowTaskbarState(taskbarSuspended);
+                    ShowTaskbarState(taskbarWaiting);
             };
         }
         var close = new Button { Text = "Close", AutoSize = true, Anchor = AnchorStyles.Right };
@@ -200,15 +200,16 @@ internal sealed class SettingsForm : Form
         };
     }
 
-    internal void ShowTaskbarState(bool suspended)
+    // Waiting is the reason the taskbar is with Windows for now, or null.
+    internal void ShowTaskbarState(string? waiting)
     {
-        taskbarSuspended = suspended;
+        taskbarWaiting = waiting;
         if (taskbarStatus is null || taskbarMode is null)
             return;
         taskbarStatus.Text = (TaskbarMode)taskbarMode.SelectedIndex switch
         {
             TaskbarMode.Off => "Windows controls the taskbar.",
-            _ when suspended => "Paused while the desktop is covered or Windows settles.",
+            _ when waiting is not null => $"Windows has the taskbar for now: {waiting}.",
             _ when !preferences.FadeTaskbar => "Active for this session.",
             TaskbarMode.FollowCursor => "Fades around the cursor using your icon settings.",
             _ => "Fades evenly across the bar using your icon settings."

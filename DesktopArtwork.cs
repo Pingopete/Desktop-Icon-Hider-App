@@ -4,16 +4,50 @@ using System.Runtime.InteropServices;
 
 namespace DesktopIconHider;
 
-internal sealed record ArtworkTile(Size Size, int[] Pixels);
+// IconBottom and Label describe Explorer's hot area. Exact means the tile
+// matches Explorer's drawing, so it can also stand in for a selected icon.
+// Unfolded is the picture with every line of the title, if that differs.
+internal sealed record ArtworkTile(Size Size, int[] Pixels, int IconBottom = 0, Rectangle Label = default, bool Exact = false,
+    ArtworkTile? Unfolded = null)
+{
+    // Explorer highlights an icon over the full width beside the picture, but
+    // only over the title itself below it. The rest counts as empty desktop.
+    internal bool HitTest(Point point) => new Rectangle(Point.Empty, Size).Contains(point) &&
+        (IconBottom == 0 || point.Y < IconBottom || Label.Contains(point));
+}
 
 // The worker exchanges plain premultiplied pixels with the UI. It does not
 // share Shell COM objects, file handles, or GDI bitmaps with a fade frame.
 internal sealed class DesktopArtwork
 {
-    private readonly record struct ImageKey(string Identity, string Label, int IconSize, uint Dpi, Size TileSize);
+    private readonly record struct ImageKey(string Identity, string Label, int IconSize, uint Dpi, Size TileSize, int Overlay, bool Shield);
     private sealed record ImageEntry(ArtworkTile Tile, DateTime Changed, long CheckedAt);
     private readonly Dictionary<ImageKey, ImageEntry> images = [];
     internal Dictionary<Rectangle, ArtworkTile> Tiles { get; } = [];
+    private readonly Dictionary<(string Name, Size Size), ArtworkTile> named = [];
+
+    // Pictures belong to a title and a size, not to a place. A moved icon has
+    // its picture in the first frame of the new layout.
+    internal Dictionary<Rectangle, ArtworkTile> TilesFor(DesktopItems items)
+    {
+        var tiles = new Dictionary<Rectangle, ArtworkTile>();
+        if (items.Names is not { } names || names.Length != items.Items.Length)
+            return tiles;
+        var counts = names.Where(name => name is not null).GroupBy(name => name!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < names.Length; i++)
+            if (names[i] is { } name && counts[name] == 1 && named.TryGetValue((name, items.Items[i].Size), out ArtworkTile? tile))
+                tiles.TryAdd(items.Items[i], tile);
+        return tiles;
+    }
+
+    internal static DesktopArtwork ForTest(DesktopItems items, Func<int, ArtworkTile> tile)
+    {
+        var art = new DesktopArtwork();
+        for (int i = 0; i < items.Items.Length; i++)
+            art.named[(items.Names![i]!, items.Items[i].Size)] = tile(i);
+        return art;
+    }
     internal string? Failure { get; private set; }
     internal string Summary { get; private set; } = "";
 
@@ -63,6 +97,10 @@ internal sealed class DesktopArtwork
                 .ToDictionary(group => group.Key, group => group.Single().Second, StringComparer.OrdinalIgnoreCase);
             var encountered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             long now = Environment.TickCount64;
+            var overlayOf = new Dictionary<Rectangle, int>();
+            for (int index = 0; index < items.Items.Length; index++)
+                overlayOf[items.Items[index]] = IconOverlay.IndexOf(items.List, index);
+            using var title = new IconLabel(dpi);
             int found = 0, named = 0, fit = 0, restored = 0, failedImages = 0;
             int lastItemError = 0;
             for (int index = 0; index < count; index++)
@@ -100,13 +138,13 @@ internal sealed class DesktopArtwork
                         LabelOf(shellItem, 0x80028000) is not { Length: > 0 } identity)
                         continue;
                     fit++;
-                    var key = new ImageKey(identity, label, iconSize, dpi, bounds.Size);
+                    var key = new ImageKey(identity, label, iconSize, dpi, bounds.Size, overlayOf.GetValueOrDefault(bounds), Shield: false);
                     DateTime changed = Path.IsPathFullyQualified(identity) ? File.GetLastWriteTimeUtc(identity) : DateTime.MinValue;
                     ImageEntry? saved = previous?.images.GetValueOrDefault(key);
                     ImageEntry? entry = saved;
                     if (saved is null || saved.Changed != changed || now - saved.CheckedAt > 60000)
                     {
-                        if (shellObject is IShellItemImageFactory factory && TryLoadTile(factory, key) is { } tile)
+                        if (shellObject is IShellItemImageFactory factory && TryLoadTile(factory, key with { Shield = IconOverlay.NeedsShield(shellItem) }, title) is { } tile)
                         {
                             if (saved is not null && saved.Tile.Pixels.AsSpan().SequenceEqual(tile.Pixels))
                                 tile = saved.Tile;
@@ -121,6 +159,7 @@ internal sealed class DesktopArtwork
                             restored++;
                         artwork.images[key] = entry;
                         artwork.Tiles.TryAdd(bounds, entry.Tile);
+                        artwork.named[(label, bounds.Size)] = entry.Tile;
                     }
                 }
                 catch (Exception error) when (error is ArgumentException or IOException or
@@ -154,22 +193,36 @@ internal sealed class DesktopArtwork
         return artwork;
     }
 
-    private static ArtworkTile? TryLoadTile(IShellItemImageFactory factory, ImageKey key)
+    private static ArtworkTile? TryLoadTile(IShellItemImageFactory factory, ImageKey key, IconLabel title)
     {
-        try { return LoadTile(factory, key); }
+        try { return LoadTile(factory, key, title); }
         catch (Exception error) when (error is ExternalException or ArgumentException) { return null; }
     }
 
-    private static ArtworkTile? LoadTile(IShellItemImageFactory factory, ImageKey key)
+    private static ArtworkTile? LoadTile(IShellItemImageFactory factory, ImageKey key, IconLabel title)
     {
-        // Extraction is on the STA worker. Request the icon, including for
-        // files that Windows would otherwise represent with a thumbnail.
-        if (factory.GetImage(new Size(key.IconSize, key.IconSize), 4, out nint handle) < 0 || handle == 0)
+        if (LoadImage(factory, key.IconSize) is not { } icon)
             return null;
-        try
         {
-            if (ArtworkBitmap.ReadIcon(handle) is not { } icon)
-                return null;
+            if (title.Arrange(key.TileSize, key.IconSize, key.Label) is { } place)
+            {
+                using (icon)
+                {
+                    ArtworkTile? unfolded = null;
+                    if (!place.Whole)
+                    {
+                        // The whole item also covers the folded lines it replaces.
+                        int height = key.TileSize.Height + Math.Max(0, place.FullLines - place.Fit) * title.LineHeight;
+                        var size = new Size(key.TileSize.Width, height);
+                        if (title.Arrange(size, key.IconSize, key.Label, unfolded: true) is not { } all ||
+                            (unfolded = Compose(icon, size, all, key, title)) is null)
+                            return null;
+                    }
+                    if (Compose(icon, key.TileSize, place, key, title) is { } folded)
+                        return folded with { Unfolded = unfolded };
+                    return null;
+                }
+            }
             using (icon)
             using (var tile = new Bitmap(key.TileSize.Width, key.TileSize.Height, PixelFormat.Format32bppPArgb))
             {
@@ -200,7 +253,69 @@ internal sealed class DesktopArtwork
                 return new ArtworkTile(tile.Size, ArtworkBitmap.CopyPixels(tile));
             }
         }
-        finally { ArtworkBitmap.DeleteObject(handle); }
+    }
+
+    // Runs on the STA worker. From medium icons up, Explorer shows a preview
+    // of folders and pictures unless that is turned off in Folder Options.
+    private static Bitmap? LoadImage(IShellItemImageFactory factory, int iconSize)
+    {
+        const uint preview = 0, iconOnly = 4;
+        bool previews = iconSize >= 48 && Microsoft.Win32.Registry.GetValue(
+            @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "IconsOnly", 0) is not 1;
+        Bitmap? image = Load(iconSize, previews ? preview : iconOnly) ?? (previews ? Load(iconSize, iconOnly) : null);
+        if (image is null || image.Width == image.Height)
+            return image;
+        // A picture's preview is a little smaller, to leave room for its frame.
+        image.Dispose();
+        return Load(iconSize - ThumbnailMargin, preview) ?? Load(iconSize, iconOnly);
+
+        Bitmap? Load(int size, uint flags)
+        {
+            if (factory.GetImage(new Size(size, size), flags, out nint handle) < 0 || handle == 0)
+                return null;
+            try { return ArtworkBitmap.ReadIcon(handle); }
+            finally { ArtworkBitmap.DeleteObject(handle); }
+        }
+    }
+    private const int ThumbnailMargin = 6;
+
+    private static ArtworkTile? Compose(Bitmap icon, Size size, IconLabel.Placement place, ImageKey key, IconLabel title)
+    {
+        if (title.Paint(size, place) is not { } text)
+            return null;
+        using var art = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+        var box = new Rectangle((art.Width - key.IconSize) / 2, place.IconTop, key.IconSize, key.IconSize);
+        bool thumbnail = icon.Width != key.IconSize || icon.Height != key.IconSize;
+        using (Graphics graphics = Graphics.FromImage(art))
+        {
+            if (thumbnail) // stands on the bottom of its frame
+                graphics.DrawImageUnscaled(icon, box.X + (box.Width - 2 - icon.Width) / 2, box.Bottom - 4 - icon.Height);
+            else
+                graphics.DrawImageUnscaled(icon, box.Location);
+            using Bitmap? overlay = IconOverlay.Load(key.Overlay);
+            if (overlay is not null)
+            {
+                // Explorer keeps the large-icon mark at every size.
+                int mark = Math.Min(key.IconSize, (int)Math.Round(key.Dpi / 3d));
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                graphics.DrawImage(overlay, new Rectangle(box.X, box.Bottom - mark, mark, mark));
+            }
+            using Bitmap? shield = key.Shield ? IconOverlay.LoadShield() : null;
+            if (shield is not null)
+            {
+                int side = key.IconSize / 2;
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                graphics.DrawImage(shield, new Rectangle(box.Right - side, box.Bottom - side, side, side));
+            }
+        }
+        int[] pixels = ArtworkBitmap.CopyPixels(art);
+        for (int i = 0; i < pixels.Length; i++)
+            pixels[i] = ArtworkBitmap.Over(text[i], pixels[i]);
+        int iconBottom = place.TextTop - 1;
+        var label = new Rectangle((art.Width - place.TextWidth - 4) / 2, iconBottom, place.TextWidth + 4, art.Height - iconBottom);
+        return new ArtworkTile(size, pixels, iconBottom, label, Exact: !thumbnail);
     }
 
     private static string? LabelOf(IShellItem item, uint kind)
@@ -265,9 +380,10 @@ internal sealed class DesktopArtwork
     }
 
     [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IShellItem
+    internal interface IShellItem
     {
-        void BindToHandler(); void GetParent();
+        [PreserveSig] int BindToHandler(nint context, in Guid handler, in Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object value);
+        void GetParent();
         [PreserveSig] int GetDisplayName(uint kind, out nint value);
     }
 

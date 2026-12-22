@@ -42,6 +42,10 @@ internal static class ShellCoverage
 
     internal static bool IsShellPopup(nint window) => IsShellPopup(window, Native.WindowClass(window));
 
+    // Start, search and the notification flyouts belong to an open taskbar.
+    // The touch keyboard and emoji panel do not.
+    internal static bool IsShellFlyout(nint window) => IsShellPopup(window) && ProcessName(window) != "TextInputHost";
+
     private static bool IsShellPopup(nint window, string windowClass)
     {
         return IsSurfaceClass(windowClass) && IsSurface(windowClass, ProcessName(window));

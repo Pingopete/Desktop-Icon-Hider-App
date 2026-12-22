@@ -8,6 +8,9 @@
            InstallerVersion="500">
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Desktop Icon Hider is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon.ico" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
     <Launch Condition="Installed OR VersionNT64" Message="Desktop Icon Hider requires 64-bit Windows." />
 
     <StandardDirectory Id="LocalAppDataFolder">
@@ -25,7 +28,7 @@
       <RegistryValue Root="HKCU" Key="Software\DesktopIconHider" Name="InstallLocation"
                      Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
       <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Desktop Icon Hider"
-                Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+                Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.ico" Advertise="no" />
     </Component>
 
     <Component Id="StartupEntry" Directory="INSTALLFOLDER" Guid="9c211853-cec6-4489-a173-bf5c62d2c0c4" Bitness="always64">

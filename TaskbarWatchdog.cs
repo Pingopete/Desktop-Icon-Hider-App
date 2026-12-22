@@ -94,7 +94,7 @@ internal sealed class TaskbarWatchdog : IDisposable
         }
     }
 
-    internal bool Restored(bool complete)
+    internal bool Restored(bool complete, bool wait = true)
     {
         if (complete)
         {
@@ -104,7 +104,7 @@ internal sealed class TaskbarWatchdog : IDisposable
         }
 
         retry.Set();
-        return process.WaitForExit(2600) && process.ExitCode == 0;
+        return wait && process.WaitForExit(2600) && process.ExitCode == 0;
     }
 
     internal static int Run(Guid token, string path, ITaskbarShell shell, int timeout = Timeout.Infinite)
@@ -132,14 +132,30 @@ internal sealed class TaskbarWatchdog : IDisposable
         }
     }
 
-    internal static bool RecoverAbandoned(string path, ITaskbarShell shell)
+    internal static bool RecoverAbandoned(string path, ITaskbarShell shell, bool ownLeaseEnded = false)
     {
         if (!File.Exists(path))
             return true;
         if (Read(path) is not { } journal)
-            return false;
+            return RemoveUnreadable(path, shell);
         using Process? owner = ReadParent(journal);
-        return owner is null && Recover(journal, path, shell);
+        // Our own journal may only be claimed by the controller, which knows
+        // that it holds no lease and that the old recovery process has ended.
+        return (owner is null || ownLeaseEnded && owner.Id == Environment.ProcessId) && Recover(journal, path, shell);
+    }
+
+    // A damaged record cannot say what to restore. If the bar carries none of
+    // our changes, keeping the record would only block the fade for good.
+    private static bool RemoveUnreadable(string path, ITaskbarShell shell)
+    {
+        try
+        {
+            if (shell.Read() is not { CanLease: true } || DateTime.UtcNow - File.GetLastWriteTimeUtc(path) < TimeSpan.FromSeconds(10))
+                return false;
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
     private static bool Recover(TaskbarJournal journal, string path, ITaskbarShell shell)

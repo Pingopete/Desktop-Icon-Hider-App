@@ -130,7 +130,13 @@ internal static partial class Integration
         };
         nativeBar.Show();
         Application.DoEvents();
-        ArtworkTile? opaque = TaskbarArtwork.Capture(nativeBar.Handle, nativeBar.Size);
+        ArtworkTile? opaque = null;
+        // The first paint can arrive late on a busy machine.
+        for (int i = 0; i < 100 && (opaque = TaskbarArtwork.Capture(nativeBar.Handle, nativeBar.Size)) is null; i++)
+        {
+            Thread.Sleep(10);
+            Application.DoEvents();
+        }
         Check(opaque is not null, "Could not capture the undimmed taskbar fixture.");
         using var barArtwork = ArtworkSurface.TryCreate(nativeBar.Bounds)
             ?? throw new InvalidOperationException("No taskbar artwork window.");

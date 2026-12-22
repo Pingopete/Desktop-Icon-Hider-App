@@ -4,7 +4,7 @@ namespace DesktopIconHider;
 
 // Explorer exposes one alpha value for the entire taskbar. Live, mouse-transparent
 // strips show the scene behind it at the sides. The native controls keep input.
-internal sealed class TaskbarGradient(TaskbarSnapshot original) : IDisposable
+internal sealed class TaskbarGradient(TaskbarSnapshot original) : ITaskbarGradient
 {
     private readonly Magnifier magnifier = new();
     private readonly List<IconCover> covers = [];
@@ -18,9 +18,9 @@ internal sealed class TaskbarGradient(TaskbarSnapshot original) : IDisposable
     private bool unavailable;
     private int prepared;
     private nint[] exclude = [];
-    internal bool Ready => prepared == runs.Length;
+    public bool Ready => prepared == runs.Length;
 
-    internal bool Update(TaskbarFadeMap? frame)
+    public bool Update(TaskbarFadeMap? frame)
     {
         if (unavailable)
             return false;
@@ -44,7 +44,7 @@ internal sealed class TaskbarGradient(TaskbarSnapshot original) : IDisposable
             checkOrder = now + 125;
             // Keep our strip immediately above the bar, below open menus.
             nint previous = Native.GetWindow(original.Window.Hwnd, Native.GwPrevious);
-            if (!showing || previous != covers[0].Handle)
+            if (!showing || previous != covers[0].Handle || covers.Any(c => !Native.IsWindowVisible(c.Handle)))
             {
                 for (int i = 0; previous != 0 && i < covers.Count; i++)
                 {
@@ -166,7 +166,7 @@ internal sealed class TaskbarGradient(TaskbarSnapshot original) : IDisposable
         return true;
     }
 
-    internal void Hide()
+    public void Hide()
     {
         if (!showing)
             return;

@@ -6,7 +6,7 @@ A Windows 10 tray utility that fades native desktop icons individually on the pr
 
 For an installed copy, exit any existing tray instance and run the [Windows installer](installer/DesktopIconHider-1.0.0-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. With its Startup switch enabled, it runs when you sign in to Windows. The app requires the .NET 8 Desktop Runtime for x64.
 
-To update, exit through the tray menu and run the newer MSI. It replaces the installed version in the same location. Your settings are stored in your Windows profile and carry forward.
+To update, exit through the tray menu or run `DesktopIconHider.exe --exit`, then run the newer MSI. It replaces the installed version in the same location. Your settings are stored in your Windows profile and carry forward. The tray menu shows the running version.
 
 For the portable build, extract all four files from the [portable ZIP](installer/DesktopIconHider-1.0.0-Static-and-Live.zip) into one folder and run `DesktopIconHider.exe`.
 
@@ -16,16 +16,16 @@ Double-click the tray icon or choose **Settings**:
 - **Fully visible distance** sets how close an icon needs to be to become fully visible. At zero the prior automatic near-pointer reach is used. Raising it moves that boundary outward inside the same outer radius.
 - **Fade-out tail** defaults to 0.5 seconds for a new profile. Choose **Off** for position-only fading or set a tail of up to 2 seconds.
 - **Fade smoothing** limits how quickly opacity changes in either direction. Choose **Off** for immediate response or set up to 1 second for a full fade.
-- **Idle fade** dims nearby icons after the pointer rests for 2 seconds. Set the fade duration from 0.1 to 10 seconds, or choose **Off** at zero. The default is 3 seconds. Moving the pointer restores normal proximity fading immediately.
-- **Cache icon and taskbar artwork (experimental)** loads icon graphics and, when taskbar fading is enabled, a taskbar snapshot at startup. Both taskbar modes blend the artwork over the live desktop without copying the wallpaper. Explorer receives clicks and takes over during ordinary taskbar interaction, icon selection, dragging, or renaming. Until a complete taskbar snapshot is available, the bar uses Windows' whole-bar opacity. The experiment starts off, and cached icon labels can look slightly different from Explorer's.
+- **Idle fade** dims nearby icons after the pointer rests for 2 seconds. Set the fade duration from 0.1 to 10 seconds, or choose **Off** at zero. The default is 3 seconds. Moving the pointer restores normal proximity fading immediately. Selected icons and a taskbar that only has keyboard focus fade the same way.
+- **Cache icon and taskbar artwork (experimental)** loads icon graphics and, when taskbar fading is enabled, a taskbar snapshot at startup. Both taskbar modes blend the artwork over the live desktop without copying the wallpaper. Cached icons show the same hover and selection highlight as Explorer, in the colors of the current Windows theme, and the full title of the selected icon. Explorer still receives every click. It draws an icon itself only while that icon is renamed, touched by a selection marquee or under a drag. Until a complete taskbar snapshot is available, the bar uses Windows' whole-bar opacity. The experiment starts off.
 
 Settings are saved per Windows user. Existing saved radius and tail values take precedence. When loading the original two-distance settings, the app converts the previous outer distance to a radius multiplier.
 
 Choose **Show all icons** or **Resume fading** from the tray. The same toggle is available with **Ctrl+Alt+Shift+I** when the shortcut appears in the tray menu. The tray action is available if another app has registered the shortcut.
 
-Dragging on the desktop temporarily shows the native icons so Explorer can draw a continuous selection marquee. After release, selected icons stay visible while the desktop has focus. Renaming temporarily reveals the desktop icons so the native edit field stays usable.
+While you drag, only the icons inside the selection marquee or under the dragged files show their native picture. The others keep fading. After release, selected icons stay visible while the desktop has focus, until **Idle fade** dims them. Moving the pointer or changing the selection shows them again. Renaming uncovers only the icon being renamed.
 
-The app caches icon positions and reuses unchanged fade regions. It listens for Explorer layout changes and refreshes after dragging, renaming or changing display scale. With Wallpaper Engine it also checks the layout every 15 seconds, more often if notifications are unavailable. Icon artwork, selection and text remain live in Explorer.
+The app caches icon positions and reuses unchanged fade regions. It listens for Explorer layout changes and refreshes after dragging, renaming, closing a desktop menu or changing display scale. With Wallpaper Engine it also checks the layout every 15 seconds, more often if notifications are unavailable. Moving an icon does not discard the pictures of the others. While another window covers the desktop the icons stay masked, so Win+D does not flash all of them.
 
 The app automatically detects when Wallpaper Engine is providing the primary display's backdrop. It uses filtered live magnification in that mode. For a Windows picture, it reads the image and its placement from Windows and caches the rendered background on the primary display. Windows solid colors also work. Explorer continues to receive shortcut input in each mode.
 
@@ -39,25 +39,35 @@ The **Taskbar** menu remembers your choice across launches. Older profiles keep 
 - **Follow cursor** uses the icon fade around the pointer. Moving up narrows and dims the visible section. A moving pointer leaves a local trail when the tail is enabled.
 - **Whole bar** applies the same brightness across the full width, based on the distance above the bar.
 
-Both fade modes share **Fade radius**, **Fully visible distance**, **Fade smoothing**, **Fade-out tail** and **Idle fade** with the icons. Hovering an app hides the taskbar immediately and clears the tail. Touch the bottom edge of the primary display to open the taskbar over a maximized window. The app reuses the fade curve and regions while Windows draws the buttons, clock and notifications. For a single session run `DesktopIconHider.exe --fade-taskbar` with the previous instance closed.
+Both fade modes share **Fade radius**, **Fully visible distance**, **Fade smoothing**, **Fade-out tail** and **Idle fade** with the icons. Hovering an app hides the taskbar immediately and clears the tail. After you click the bar it stays open until there is no pointer or keyboard input for the idle fade. Open menus and Start keep it visible. Touch the bottom edge of the primary display to open the taskbar over a maximized window. The app reuses the fade curve and regions while Windows draws the buttons, clock and notifications. For a single session run `DesktopIconHider.exe --fade-taskbar` with the previous instance closed.
 
 Near-pointer icon fading continues when the pointer is over the primary taskbar.
 
-The local gradient prepares its layers in the background when it first activates. During preparation you can move directly onto the bar to access it. The prepared layers stay hidden and idle in fullscreen so the fade can resume quickly afterward.
+The local gradient prepares its layers in the background when it first activates. During preparation you can move directly onto the bar to access it. The prepared layers stay hidden and idle in fullscreen so the fade can resume quickly afterward. If the layers cannot be shown, the whole bar fades evenly while the app tries again.
 
-With Windows auto-hide on, the app leaves it on to keep the original desktop grid and maximized work area. It controls the position and opacity of the native bar while active. A fullscreen or borderless app covering the primary desktop temporarily returns the bar to Windows. Showing the desktop with Win+D lets the fade resume once Explorer's taskbar settles. Disabling the option or exiting restores the native bar.
+With Windows auto-hide on, the app leaves it on to keep the original desktop grid and maximized work area. It controls the position and opacity of the native bar while active. A fullscreen or borderless app covering the primary desktop keeps the bar hidden, so it is ready as soon as you press Win+D or open Start. Disabling the option or exiting restores the native bar.
+
+The app compares the bar with what it should look like on every frame. It puts back opacity, position and stacking order when Explorer changes them, and it only makes the native bar transparent while its cached picture is confirmed on top. If Explorer restarts, the displays change or a repair does not hold, Windows gets the untouched bar back and the app tries again by itself. The tray menu and Settings show the reason while it waits.
+
+If you force-close every DesktopIconHider process while the taskbar is faded, the taskbar can stay invisible. Start the app again or restart Windows Explorer to bring it back.
+
+Each change is recorded in `%LOCALAPPDATA%\DesktopIconHider\taskbar.log`, which is limited to two files of 256 KB. It holds window classes and program names but no window titles. **Copy taskbar diagnostics** in the tray menu copies the latest entries and the current state.
 
 ## Local checks
 
 Build with the .NET 8 SDK on Windows. To include the taskbar controls, use `dotnet build DesktopIconHider.csproj -c Release -p:EnableNativeTaskbarFade=true`.
 
-Raise `Version` in `DesktopIconHider.csproj` for each release. From PowerShell, run `installer/Build-Installer.ps1 -AppSource <build folder> -OutputPath <msi path>` to package the four framework-dependent build files with WiX. The installer uses the build's version. The verification script checks the Start menu, startup registration and extracted payload. Pass `-PreviousInstallerPath` to verify the upgrade against an earlier release.
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File installer\Deploy.ps1` to build, package, install and start the app in one step. It raises `Version` when the installed copy already has it, closes the running copy with `--exit`, checks the installed files and goes back to the previous version if the new one does not start. It also writes the ZIP and MSI to `bin/Release` and refreshes `bin/Release/TestBuild`. Add `-BuildOnly` to stop before the installed copy is touched.
+
+To package by hand, raise `Version` in `DesktopIconHider.csproj` for each release. From PowerShell, run `installer/Build-Installer.ps1 -AppSource <build folder> -OutputPath <msi path>` to package the four framework-dependent build files with WiX. The installer uses the build's version. The verification script checks the Start menu, startup registration and extracted payload. Pass `-PreviousInstallerPath` to verify the upgrade against an earlier release.
 
 Build the project under tests/DesktopIconHider.Integration. Pass --checks, --fixture, --gradients, --crowded, --idle, --edge, --flicker, --tail-drag, --wide-owned, --latency, --latency-tail, --perf, or --live, followed by a report path. The checks cover settings, timing, visual fade behavior, startup, input state, and the maximum-radius geometry. Desktop fixtures use temporary owned windows on the primary display and record numeric results only.
 
 The application also accepts --wallpaper-diagnostic followed by a report path for a read-only diagnostic.
 
 The `--artwork-catalog` check reads the live Shell icons and tests bitmap reuse. The `--artwork-pixels` fixture checks the cached fade, native selection, and switching the experiment off. Both take a report path.
+
+`--icon-transitions` and `--hover-plates` check focus, selection, moves, hand-over to Explorer and the hover highlight on a temporary list view. `--taskbar-states`, `--taskbar-windows` and `--taskbar-coverage` put the taskbar fade through lost opacity, lost stacking order, slides, Explorer hangs and restarts, display changes and random event sequences on simulated taskbars. `assets/Make-Icon.ps1` redraws the app icon.
 
 The `--taskbar-lease` integration check exercises settings, ordinary startup, fullscreen transitions and crash recovery using an isolated fixture. Build the integration project with `-p:DefineConstants=NATIVE_TASKBAR_FADE` to include the tray startup check. The `--taskbar-gradient` check measures strip geometry and, on an interactive desktop, the rendered colors. The `--taskbar-readiness` check reads the current state. Only run `--native-taskbar-trial` on a free primary desktop with Windows auto-hide enabled and no other taskbar controller. It briefly changes the real taskbar position and opacity and checks restoration, both work areas and icon positions.
 

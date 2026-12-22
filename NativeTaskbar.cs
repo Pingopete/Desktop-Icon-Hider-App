@@ -19,11 +19,25 @@ internal sealed record TaskbarSnapshot(TaskbarWindow Window, Rectangle Original,
         Primary.Bounds.Right, Dock.Top);
 
     internal bool SameTopology(TaskbarSnapshot other) =>
-        Displays.Select(display => (display.Handle, display.Bounds, display.Primary))
-            .SequenceEqual(other.Displays.Select(display => (display.Handle, display.Bounds, display.Primary)));
+        Shape().SequenceEqual(other.Shape());
+
+    // Monitor handles are renumbered after sleep. Position identifies a display.
+    private IEnumerable<(Rectangle, bool)> Shape() => Displays.OrderBy(d => d.Bounds.X).ThenBy(d => d.Bounds.Y)
+        .Select(d => (d.Bounds, d.Primary));
+    internal Rectangle Hidden => (AppBarState & AutoHide) != 0 ? Dock with { Y = Primary.Bounds.Bottom - 2 } : Dock;
+    // Without auto-hide the lease extends the primary work area below the bar.
+    internal TaskbarSnapshot WhileLeased => (AppBarState & AutoHide) != 0 ? this : this with
+    {
+        Displays = [.. Displays.Select(d => d.Primary ? d with { Work = d.Bounds } : d)]
+    };
+    internal bool SameLayout(TaskbarSnapshot other) => Window == other.Window && Dock == other.Dock &&
+        AppBarState == other.AppBarState && Conflict == other.Conflict && SameTopology(other) &&
+        Primary.Work == other.Primary.Work && SameSecondaryWork(other);
 
     internal bool SameSecondaryWork(TaskbarSnapshot other) =>
-        Displays.Where(display => !display.Primary).SequenceEqual(other.Displays.Where(display => !display.Primary));
+        SecondaryWork().SequenceEqual(other.SecondaryWork());
+    private IEnumerable<(Rectangle, Rectangle)> SecondaryWork() => Displays.Where(d => !d.Primary)
+        .OrderBy(d => d.Bounds.X).ThenBy(d => d.Bounds.Y).Select(d => (d.Bounds, d.Work));
 
     internal bool CanLease => !Conflict && (ExtendedStyle & Native.WsExLayered) == 0 &&
         Dock.Width > 0 && Dock.Height > 0 && Dock.Height < Primary.Bounds.Height / 4 &&
@@ -42,7 +56,15 @@ internal interface ITaskbarShell
     bool SetAlpha(TaskbarWindow window, byte alpha);
     bool ReadAlpha(TaskbarWindow window, out byte alpha);
     bool EnsureDocked(TaskbarWindow window, Rectangle dock);
-    void RestorePosition(TaskbarWindow window, Rectangle original);
+    void RestorePosition(TaskbarWindow window, Rectangle original, bool wait = true);
+    // Null once this HWND is no longer Explorer's bar. Must not wait for Explorer.
+    BarStatus? Observe(TaskbarWindow window) => Read() is { } now && now.Window == window
+        ? new(now.Original, now.ExtendedStyle, ReadAlpha(window, out byte a) ? a : null, true) : null;
+    void Raise(TaskbarWindow window) { }
+    ITaskbarStrip? OpenStrip(TaskbarSnapshot snapshot) => null;
+    ITaskbarGradient? OpenGradient(TaskbarSnapshot snapshot) => null;
+    // For the log only.
+    string Describe(TaskbarSnapshot snapshot) => "";
 }
 
 internal sealed class NativeTaskbar : ITaskbarShell
@@ -121,6 +143,46 @@ internal sealed class NativeTaskbar : ITaskbarShell
         Native.GetLayeredWindowAttributes(window.Hwnd, out uint key, out alpha, out uint flags) &&
         key == 0 && flags == AlphaFlag;
 
+    private nint desktop;
+    public BarStatus? Observe(TaskbarWindow window)
+    {
+        nint bar = window.Hwnd;
+        if (Native.FindWindowEx(0, 0, MainClass, null) != bar || Native.WindowProcess(bar) != (uint)window.ProcessId ||
+            !Native.TryGetWindowBounds(bar, out Rectangle bounds))
+            return null;
+        int style = Native.GetWindowLong(bar, ExStyle);
+        if (!Native.IsWindow(desktop))
+            desktop = DesktopCoverage.FindDesktop(WindowStack.Snapshot());
+        bool front = Native.IsWindowVisible(bar) && (style & Native.WsExTopmost) != 0 &&
+            (desktop == 0 || !WindowStack.Topmost(desktop) || WindowStack.IsAbove(bar, desktop));
+        return new(bounds, style, ReadAlpha(window, out byte alpha) ? alpha : null, front);
+    }
+
+    public void Raise(TaskbarWindow window) => WindowStack.Raise(window.Hwnd);
+    public ITaskbarStrip? OpenStrip(TaskbarSnapshot snapshot) => new TaskbarArtworkCache(snapshot);
+    public ITaskbarGradient? OpenGradient(TaskbarSnapshot snapshot) => new TaskbarGradient(snapshot);
+
+    public string Describe(TaskbarSnapshot snapshot)
+    {
+        nint bar = snapshot.Window.Hwnd, foreground = Native.GetForegroundWindow();
+        List<nint> stack = WindowStack.Snapshot();
+        nint root = DesktopCoverage.FindDesktop(stack);
+        var text = new System.Text.StringBuilder();
+        text.Append($"bar {Line(bar)}; dock {snapshot.Dock}; desktop {Line(root)}; foreground {Line(foreground)}; over the dock:");
+        foreach (nint window in stack.Where(w => Native.TryGetVisibleFrame(w, out Rectangle frame) && frame.IntersectsWith(snapshot.Dock)).Take(8))
+            text.Append($" [{Line(window)}]");
+        return text.ToString();
+
+        static string Line(nint window)
+        {
+            Native.TryGetWindowBounds(window, out Rectangle bounds);
+            bool shown = Native.TryGetVisibleFrame(window, out _);
+            byte? alpha = Native.GetLayeredWindowAttributes(window, out _, out byte value, out uint flags) && (flags & 2) != 0 ? value : null;
+            return $"{window:X} {Native.WindowClass(window)} pid {Native.WindowProcess(window)} {bounds.X},{bounds.Y} {bounds.Width}x{bounds.Height} " +
+                $"ex {Native.GetWindowLong(window, ExStyle):X} alpha {alpha?.ToString() ?? "-"}{(shown ? "" : " not shown")}";
+        }
+    }
+
     public bool EnsureDocked(TaskbarWindow window, Rectangle dock)
     {
         if (!Native.TryGetWindowBounds(window.Hwnd, out Rectangle actual))
@@ -130,26 +192,49 @@ internal sealed class NativeTaskbar : ITaskbarShell
         if (actual.Size != dock.Size || actual.Left != dock.Left || actual.Top < dock.Top || actual.Top > dock.Bottom ||
             !SameWindow(window))
             return false;
-        return Native.SetWindowPos(window.Hwnd, 0, dock.X, dock.Y, 0, 0, NoPositionSideEffects) &&
+        // Explorer may be busy with its own slide. Never wait for it here.
+        return Native.SetWindowPos(window.Hwnd, 0, dock.X, dock.Y, 0, 0, NoPositionSideEffects | WindowStack.Async) &&
             Native.TryGetWindowBounds(window.Hwnd, out actual) && actual == dock;
     }
 
-    public void RestorePosition(TaskbarWindow window, Rectangle original)
+    public void RestorePosition(TaskbarWindow window, Rectangle original, bool wait = true)
     {
         if (SameWindow(window) && Native.TryGetWindowBounds(window.Hwnd, out Rectangle current) &&
-            current.Size == original.Size && current != original)
-            Native.SetWindowPos(window.Hwnd, 0, original.X, original.Y, 0, 0, NoPositionSideEffects);
+            current.Size == original.Size && current != original &&
+            // Farther away means Explorer moved it to another edge or layout.
+            current.Left == original.Left && Math.Abs(current.Top - original.Top) <= original.Height)
+            Native.SetWindowPos(window.Hwnd, 0, original.X, original.Y, 0, 0,
+                NoPositionSideEffects | (wait ? 0 : WindowStack.Async));
     }
 
-    internal static bool HoldVisible(TaskbarWindow window, nint foreground)
+    // Menus, flyouts and captured input keep the bar open. The bar can also
+    // keep plain keyboard focus long after a click, which is not enough here.
+    // Every reason needs something the user can see or is doing: Explorer
+    // leaves cloaked popups and stale menu flags behind, for example after Win+D.
+    internal static string? HoldReason(TaskbarWindow window, nint foreground, bool buttonDown)
     {
-        if (foreground == window.Hwnd || Native.GetAncestor(foreground, 3) == window.Hwnd ||
-            ShellCoverage.IsShellPopup(foreground))
-            return true;
+        if (foreground != 0 && foreground != window.Hwnd && Native.TryGetVisibleFrame(foreground, out _))
+        {
+            if (Native.GetAncestor(foreground, 3) == window.Hwnd)
+                return "taskbar popup";
+            if (ShellCoverage.IsShellFlyout(foreground))
+                return "shell popup";
+        }
         uint thread = GetWindowThreadProcessId(window.Hwnd, out _);
         GuiThreadInfo gui = new() { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
-        return thread != 0 && GetGUIThreadInfo(thread, ref gui) &&
-            ((gui.Flags & 0x1C) != 0 || gui.Capture != 0);
+        if (thread == 0 || !GetGUIThreadInfo(thread, ref gui))
+            return null;
+        if ((gui.Flags & 0x1C) != 0 && MenuIsOpen(window))
+            return "menu";
+        return buttonDown && gui.Capture != 0 ? "captured pointer" : null;
+    }
+
+    private static bool MenuIsOpen(TaskbarWindow window)
+    {
+        for (nint menu = Native.FindWindowEx(0, 0, "#32768", null); menu != 0; menu = Native.FindWindowEx(0, menu, "#32768", null))
+            if (Native.IsWindowVisible(menu) && Native.WindowProcess(menu) == (uint)window.ProcessId)
+                return true;
+        return false;
     }
 
     internal static bool PointerOverApp(TaskbarSnapshot snapshot, Point point, nint foreground)
@@ -199,7 +284,7 @@ internal sealed class NativeTaskbar : ITaskbarShell
             if (!process.ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase) ||
                 process.SessionId != self.SessionId)
                 return false;
-            uint dpi = GetDpiForWindow(handle);
+            uint dpi = Native.GetDpiForWindow(handle);
             if (dpi == 0)
                 return false;
             window = new(handle.ToInt64(), process.Id, process.StartTime.ToUniversalTime().Ticks, process.SessionId, dpi);
@@ -279,8 +364,6 @@ internal sealed class NativeTaskbar : ITaskbarShell
     private static extern nint SetWindowLongPtr(nint handle, int index, nint value);
     [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
     private static extern bool SystemParametersInfo(uint action, uint param, ref Native.Rect rect, uint flags);
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(nint handle);
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint handle, out uint process);
     [DllImport("user32.dll")]

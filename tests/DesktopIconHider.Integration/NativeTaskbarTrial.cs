@@ -147,7 +147,7 @@ internal static partial class Integration
         var shell = new NativeTaskbar();
         if (shell.Read() is { } snapshot)
         {
-            report.AppendLine($"Production taskbar fullscreen detection: {TaskbarFadeController.DesktopReader()(snapshot).Fullscreen}.");
+            report.AppendLine($"Production taskbar fullscreen detection: {TaskbarInputReader.ForDesktop()(snapshot).Fullscreen}.");
             report.AppendLine($"Native bottom taskbar ready {snapshot.CanLease}, auto-hide {(snapshot.AppBarState & 1) != 0}, " +
                 $"primary {snapshot.Primary.Bounds}, work area {snapshot.Primary.Work}, other displays {snapshot.Displays.Length - 1}.");
             string alpha = shell.ReadAlpha(snapshot.Window, out byte actual) ? $"{actual}/255" : "unlayered";
@@ -192,7 +192,7 @@ internal static partial class Integration
         var input = new TaskbarInput(null, false, false);
         using var controller = new TaskbarFadeController(shell, journal, "--native-taskbar-guard", _ => input);
         var elapsed = System.Diagnostics.Stopwatch.StartNew();
-        controller.Stopped += reason => report.AppendLine($"Controller stopped: {reason}");
+        controller.StatusChanged += () => report.AppendLine($"Taskbar fade: {controller.Status}");
         report.AppendLine($"Original bar {original.Original}, native dock {original.Dock}.");
         try
         {

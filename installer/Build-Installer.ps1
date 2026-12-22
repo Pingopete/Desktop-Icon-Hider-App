@@ -38,7 +38,7 @@ if (!$WixPath) {
 $working = Join-Path $project 'obj\installer-build'
 New-Item -ItemType Directory -Path $working -Force | Out-Null
 $buildArgs = @('build', (Join-Path $PSScriptRoot 'DesktopIconHider.wxs'), '-arch', 'x64',
-    '-d', "AppSource=$compiled", '-d', "Version=$packageVersion", '-intermediateFolder', $working, '-out', $output)
+    '-d', "AppSource=$compiled", '-d', "Version=$packageVersion", '-d', "AppIcon=$(Join-Path $project 'assets\DesktopIconHider.ico')", '-intermediateFolder', $working, '-out', $output)
 & $WixPath @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 Get-Item -LiteralPath $output

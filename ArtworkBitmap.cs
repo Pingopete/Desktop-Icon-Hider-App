@@ -112,6 +112,48 @@ internal static class ArtworkBitmap
         finally { bitmap.UnlockBits(data); }
     }
 
+    // Runs a GDI painter on a top-down 32-bit surface filled with one color.
+    internal static unsafe int[]? Paint(Size size, int background, Func<nint, bool> painter)
+    {
+        nint dc = CreateCompatibleDC(0), bitmap = 0, original = 0;
+        if (dc == 0)
+            return null;
+        try
+        {
+            bitmap = CreateDIBSection(dc, BitmapInfo.For(size), 0, out nint bits, 0, 0);
+            if (bitmap == 0 || bits == 0)
+                return null;
+            original = SelectObject(dc, bitmap);
+            var pixels = new Span<int>((void*)bits, size.Width * size.Height);
+            pixels.Fill(background);
+            if (!painter(dc) || !GdiFlush())
+                return null;
+            return pixels.ToArray();
+        }
+        finally
+        {
+            if (original is not 0 and not -1)
+                SelectObject(dc, original);
+            if (bitmap != 0)
+                DeleteObject(bitmap);
+            DeleteDC(dc);
+        }
+    }
+
+    internal static bool IsPremultiplied(int pixel)
+    {
+        int alpha = (int)((uint)pixel >> 24);
+        return (pixel & 255) <= alpha && ((pixel >> 8) & 255) <= alpha && ((pixel >> 16) & 255) <= alpha;
+    }
+
+    // Premultiplied source-over. Channels cannot carry into each other.
+    internal static int Over(int top, int bottom)
+    {
+        uint alpha = (uint)top >> 24;
+        return alpha == 255 || bottom == 0 ? top :
+            top == 0 ? bottom : (int)((uint)top + (uint)ScalePixel(bottom, (byte)(255 - alpha)));
+    }
+
     internal static int ScalePixel(int pixel, byte opacity)
     {
         uint value = (uint)pixel;
@@ -132,4 +174,5 @@ internal static class ArtworkBitmap
     [DllImport("gdi32.dll")] internal static extern nint SelectObject(nint dc, nint value);
     [DllImport("gdi32.dll")] internal static extern bool DeleteObject(nint handle);
     [DllImport("gdi32.dll")] internal static extern bool DeleteDC(nint dc);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
 }

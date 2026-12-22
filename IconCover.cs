@@ -31,18 +31,7 @@ internal sealed class IconCover : NativeWindow, IDisposable
 
     internal Rectangle Bounds { get; }
 
-    private bool fullyOccluded;
-
-    internal bool FullyOccluded
-    {
-        get => fullyOccluded;
-        set
-        {
-            fullyOccluded = value;
-            if (value)
-                readyAt = long.MaxValue;
-        }
-    }
+    internal bool FullyOccluded { get; set; }
 
     internal bool CreateMagnifier()
     {
@@ -84,7 +73,6 @@ internal sealed class IconCover : NativeWindow, IDisposable
     internal bool LiveReady(long now) => now >= readyAt;
     internal bool NeedsLiveFrame => readyAt == long.MaxValue;
 
-    internal void InvalidateLiveFrame() => readyAt = long.MaxValue;
 
 
 

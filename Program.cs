@@ -7,6 +7,8 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--exit"])
+            return AppExit.Request(20000);
         ApplicationConfiguration.Initialize();
 #if NATIVE_TASKBAR_FADE
         if (args is ["--restore-taskbar", var token] && Guid.TryParseExact(token, "N", out Guid guardToken))
@@ -27,14 +29,19 @@ internal static class Program
             return 2;
 #endif
 
-        using var instance = new Mutex(true, @"Local\DesktopIconHider", out bool firstInstance);
+        using var instance = new Mutex(true, AppExit.InstanceName, out bool firstInstance);
         if (!firstInstance)
             return fadeTaskbarOnStartup ? 3 : 0;
 
         using var trace = args is ["--trace-icons", var tracePath] ? File.CreateText(tracePath) : null;
         if (trace is not null)
             trace.AutoFlush = true;
+#if NATIVE_TASKBAR_FADE
+        TaskbarLog.Start(TaskbarLog.DefaultPath);
+        TaskbarLog.Write($"started {Application.ProductVersion}");
+#endif
         using var application = new HiderContext(fadeTaskbarOnStartup: fadeTaskbarOnStartup, iconTrace: trace);
+        using var exit = new AppExit(application.ExitThread);
         Application.Run(application);
         return 0;
     }
@@ -51,6 +58,9 @@ internal sealed class HiderContext : ApplicationContext
     private readonly TaskbarFadeController taskbar;
     private bool fadeTaskbarOnStartup;
     private string? taskbarError;
+    private readonly ShellEvents events;
+    private nint lastForeground;
+    private string? TaskbarWaiting => taskbar.Suspended ? taskbar.Status : null;
 #endif
     private readonly FrameClock timer = new();
     private readonly ContextMenuStrip menu = new();
@@ -62,14 +72,12 @@ internal sealed class HiderContext : ApplicationContext
     private readonly string settingsPath;
     private FadePreferences preferences;
     private readonly DesktopDrag desktopDrag = new();
-    private bool selectionSuspended;
     private SettingsForm? settings;
     private Task<DesktopItems>? pending;
     private DesktopItems? snapshot;
     private Task<DesktopArtwork>? pendingArtwork;
     private DesktopItems? requestedArtworkLayout;
     private uint requestedArtworkDpi;
-    private DesktopItems? cachedArtworkLayout;
     private uint cachedArtworkDpi;
     private DesktopArtwork? cachedArtwork;
     private bool retrying;
@@ -97,10 +105,14 @@ internal sealed class HiderContext : ApplicationContext
         Size initialDisplay = Screen.PrimaryScreen?.Bounds.Size ?? new Size(1920, 1080);
         uint dpi = Native.GetDpiForSystem();
         preferences = FadeSettings.Load(settingsPath, initialDisplay, dpi == 0 ? 1.0 : dpi / 96.0);
+        menu.Items.Add(new ToolStripMenuItem($"Desktop Icon Hider {Application.ProductVersion.Split('+')[0]}") { Enabled = false });
         menu.Items.Add(status);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Settings", null, (_, _) => OpenSettings());
         menu.Items.Add(pause);
+#if NATIVE_TASKBAR_FADE
+        menu.Items.Add("Copy taskbar diagnostics", null, (_, _) => CopyDiagnostics());
+#endif
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
         pause.Click += (_, _) => ToggleReveal();
         hotkey = new RevealHotkey(ToggleReveal, registerHotkey);
@@ -109,8 +121,8 @@ internal sealed class HiderContext : ApplicationContext
 
         tray = new NotifyIcon
         {
-            Text = "Desktop Icon Hider",
-            Icon = SystemIcons.Application,
+            Text = $"Desktop Icon Hider {Application.ProductVersion.Split('+')[0]}",
+            Icon = LoadIcon(),
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -123,13 +135,8 @@ internal sealed class HiderContext : ApplicationContext
         taskbar = taskbarController ?? new TaskbarFadeController();
         taskbar.Configure(preferences);
         this.fadeTaskbarOnStartup = fadeTaskbarOnStartup || preferences.FadeTaskbar;
-        taskbar.SuspensionChanged += () => settings?.ShowTaskbarState(taskbar.Suspended);
-        taskbar.Stopped += reason =>
-        {
-            taskbarError = reason;
-            settings?.TaskbarStopped(reason);
-            ShowStatus(reason, immediate: true);
-        };
+        taskbar.StatusChanged += () => settings?.ShowTaskbarState(TaskbarWaiting);
+        events = new ShellEvents(taskbar.Recheck, taskbar.LookChanged);
         if (!taskbar.Recover())
         {
             taskbarError = "Previous taskbar change needs recovery.";
@@ -138,6 +145,12 @@ internal sealed class HiderContext : ApplicationContext
 #endif
         timer.Tick += (_, _) => Tick();
         timer.Start();
+    }
+
+    private static Icon LoadIcon()
+    {
+        using Stream? icon = typeof(HiderContext).Assembly.GetManifestResourceStream("DesktopIconHider.ico");
+        return icon is null ? SystemIcons.Application : new Icon(icon, SystemInformation.SmallIconSize);
     }
 
     private void ToggleReveal()
@@ -163,9 +176,9 @@ internal sealed class HiderContext : ApplicationContext
                     nextRead = 0;
                     if (!updated.CacheIconArtwork)
                     {
-                        cachedArtworkLayout = null;
                         cachedArtwork = null;
                         effect.SetArtwork(null);
+                        requestedArtworkLayout = null;
                     }
                 }
                 preferences = updated;
@@ -182,7 +195,7 @@ internal sealed class HiderContext : ApplicationContext
             if (taskbarError is not null)
                 settings.TaskbarStopped(taskbarError);
             else
-                settings.ShowTaskbarState(taskbar.Suspended);
+                settings.ShowTaskbarState(TaskbarWaiting);
 #endif
             settings.FormClosed += (_, _) => settings = null;
             settings.Show();
@@ -194,13 +207,20 @@ internal sealed class HiderContext : ApplicationContext
     }
 
 #if NATIVE_TASKBAR_FADE
+    private void CopyDiagnostics()
+    {
+        string text = $"Desktop Icon Hider {Application.ProductVersion}{Environment.NewLine}{taskbar.Diagnose()}{Environment.NewLine}{TaskbarLog.Recent()}";
+        try { Clipboard.SetText(text); }
+        catch (ExternalException) { ShowStatus("The clipboard is in use. Try again.", immediate: true); }
+    }
+
     private string? ToggleTaskbarFade(bool enable)
     {
         taskbarError = taskbar.Toggle(enable);
         if (taskbarError is not null)
             ShowStatus(taskbarError, immediate: true);
         else
-            settings?.ShowTaskbarState(taskbar.Suspended);
+            settings?.ShowTaskbarState(TaskbarWaiting);
         return taskbarError;
     }
 #endif
@@ -212,6 +232,11 @@ internal sealed class HiderContext : ApplicationContext
         {
             fadeTaskbarOnStartup = false;
             ToggleTaskbarFade(true);
+        }
+        if (Native.GetForegroundWindow() is var active && active != lastForeground)
+        {
+            lastForeground = active;
+            taskbar.Recheck();
         }
 #endif
         if (paused)
@@ -228,7 +253,7 @@ internal sealed class HiderContext : ApplicationContext
         Rectangle monitor = screen.Bounds;
         settings?.UpdateDisplay(monitor.Size);
         Rectangle scope = screen.WorkingArea;
-        uint dpi = Native.GetDpiForSystem();
+        uint dpi = Native.DesktopDpi(snapshot?.List ?? 0);
         double scale = dpi == 0 ? 1.0 : dpi / 96.0;
         long now = Environment.TickCount64;
         nint foreground = Native.GetForegroundWindow();
@@ -240,14 +265,15 @@ internal sealed class HiderContext : ApplicationContext
             if (!covered)
             {
                 desktopDrag.Reset();
-                selectionSuspended = false;
+                settling.Clear();
+                wasDragging = false;
                 generation++;
                 nextRead = 0;
-                if (!effect.SuspendForSelection())
+                if (!effect.MaskAll())
                     ClearSnapshot();
             }
             covered = true;
-            timer.Interval = 150;
+            timer.Interval = 30;
             ShowStatus("Icon fade paused while the desktop is covered");
             if (!preferences.CacheIconArtwork)
                 return;
@@ -279,7 +305,7 @@ internal sealed class HiderContext : ApplicationContext
             {
                 if (read.Result.Unavailable is { } reason)
                 {
-                    if (snapshot is not null && !retrying && reason == DesktopItems.DetailsUnavailable)
+                    if (snapshot is not null && (!retrying || layoutCache.Editing) && reason == DesktopItems.DetailsUnavailable)
                     {
                         retrying = true;
                         nextRead = now + 120;
@@ -295,9 +321,11 @@ internal sealed class HiderContext : ApplicationContext
                 else if (Native.IsWindowVisible(read.Result.List))
                 {
                     snapshot = read.Result;
+                    if (readStartedAt > settleFrom)
+                        settling.Clear();
                     snapshotDpi = dpi;
                     retrying = false;
-                    layoutCache.Bind(snapshot.List);
+                    layoutCache.Bind(snapshot.List, snapshot.Selected);
                     nextRead = now + (layoutCache.Watching && snapshot.Live is not null ? LayoutResync : ReadInterval);
                     updated = true;
                 }
@@ -319,8 +347,8 @@ internal sealed class HiderContext : ApplicationContext
             readDpi = dpi;
             nextRead = now + ReadInterval;
             bool includeNames = preferences.CacheIconArtwork;
-            StaticWallpaper? previousPicture = snapshot?.Picture;
-            pending = Task.Run(() => DesktopItems.ReadPrimary(monitor, includeNames, previousPicture));
+            DesktopItems? previous = snapshot;
+            pending = Task.Run(() => DesktopItems.ReadPrimary(monitor, includeNames, previous));
         }
 
         if (snapshot is null)
@@ -353,28 +381,38 @@ internal sealed class HiderContext : ApplicationContext
         UpdateArtwork(snapshot, dpi == 0 ? 96 : dpi, layoutUpdated);
 
         Point? cursor = ReadPointer();
-        int button = Native.GetSystemMetrics(23) != 0 ? 0x02 : 0x01; // SM_SWAPBUTTON, VK_RBUTTON/LBUTTON
-        bool primaryDown = Native.GetAsyncKeyState(button) < 0;
-        bool canStartDrag = primaryDown && cursor is Point start && effect.IsExposedDesktop(scope, start);
+        bool held = Native.GetAsyncKeyState(0x01) < 0 || Native.GetAsyncKeyState(0x02) < 0;
+        bool onDesktop = cursor is Point over && effect.IsExposedDesktop(scope, over);
         var threshold = new Size(Native.GetSystemMetrics(68), Native.GetSystemMetrics(69)); // SM_CXDRAG/CYDRAG
-        bool dragging = desktopDrag.Sample(primaryDown, cursor, canStartDrag, threshold);
-        if (!dragging)
+        bool dragging = desktopDrag.Sample(held, cursor, held && onDesktop, threshold);
+        bool menuOpen = Native.InMenuMode(snapshot.Desktop);
+        if ((pointerHeld && !held && (desktopPress || onDesktop)) || (menuWasOpen && !menuOpen))
+            layoutCache.Follow(now);
+        desktopPress = held && (desktopPress || desktopDrag.Origin is not null);
+        pointerHeld = held;
+        menuWasOpen = menuOpen;
+        bool wasEditing = layoutCache.Editing;
+        layoutCache.WatchMetrics(snapshot, now);
+        layoutCache.Observe(snapshot, foreground == snapshot.Desktop || foreground == Native.GetShellWindow(), now);
+        bool dropped = wasDragging && !held;
+        if (dropped || wasEditing && !layoutCache.Editing)
         {
-            if (selectionSuspended && !layoutCache.Editing)
-                layoutCache.Invalidate(now);
-            layoutCache.Observe(snapshot, foreground == snapshot.Desktop || foreground == Native.GetShellWindow(), now);
+            // Explorer moves or renames the icons a moment later. Leave them
+            // to it until the first layout that was read after this.
+            settling = [.. drawn];
+            if (dropped)
+                settling.UnionWith(layoutCache.Selection);
+            settleFrom = now;
         }
-        if (dragging || layoutCache.Editing)
-        {
-            TraceIcons(dragging ? "desktop drag" : "desktop rename");
-            if (!selectionSuspended && !effect.SuspendForSelection())
-                ClearSnapshot();
-            selectionSuspended = true;
-            timer.Interval = 25;
-            return;
-        }
-        selectionSuspended = false;
+        wasDragging = dragging;
         effect.SetSelection(layoutCache.Selection);
+        effect.PointerHeld = held;
+        drawn = DrawnByExplorer(snapshot, cursor, held && onDesktop, dragging);
+        if (now - settleFrom < 300)
+            drawn.UnionWith(settling);
+        else
+            settling.Clear();
+        effect.SetNative(drawn);
 
         if (!effect.Apply(scope, cursor, out bool overDesktop, FadeSettings.Radius(preferences.Multiplier, monitor.Size, preferences.FullyVisibleReach),
                 preferences.TailMilliseconds, ReadPointer, preferences.IdleFadeMilliseconds, preferences.SmoothingMilliseconds))
@@ -392,23 +430,38 @@ internal sealed class HiderContext : ApplicationContext
             snapshot.Live is null ? "Active on the primary display" : "Active with Wallpaper Engine");
     }
 
+    private bool pointerHeld, desktopPress, menuWasOpen, wasDragging;
+    private HashSet<Rectangle> drawn = [], settling = [];
+    private long settleFrom = long.MinValue / 2;
+
+    // Explorer has to draw a rename field, a marquee and a drop target itself.
+    // Uncover only the icons those touch.
+    private HashSet<Rectangle> DrawnByExplorer(DesktopItems items, Point? cursor, bool heldOverDesktop, bool dragging)
+    {
+        Rectangle area = Rectangle.Empty;
+        if (layoutCache.Editing)
+            area = Rectangle.Inflate(layoutCache.EditBounds, 2, 2);
+        else if (dragging && desktopDrag.Origin is Point from && cursor is Point to && Native.HasCapture(items.List))
+            area = Rectangle.FromLTRB(Math.Min(from.X, to.X) - 3, Math.Min(from.Y, to.Y) - 3,
+                Math.Max(from.X, to.X) + 4, Math.Max(from.Y, to.Y) + 4);
+        else if (heldOverDesktop && (dragging || desktopDrag.Origin is null) && cursor is Point target)
+            area = new Rectangle(target, new Size(1, 1));
+        return area.IsEmpty ? [] : [.. items.Items.Where(area.IntersectsWith)];
+    }
+
     private static Point? ReadPointer() => Native.GetCursorPos(out Point point) ? point : null;
 
     private void UpdateArtwork(DesktopItems items, uint dpi, bool layoutUpdated, bool applyArtwork = true)
     {
         if (pendingArtwork is { IsCompleted: true } result)
         {
-            if (preferences.CacheIconArtwork && result.IsCompletedSuccessfully &&
-                requestedArtworkDpi == dpi && SameArtworkLayout(requestedArtworkLayout, items))
+            // Pictures go by title and size, so a result stays useful after a move.
+            if (preferences.CacheIconArtwork && result.IsCompletedSuccessfully && requestedArtworkDpi == dpi &&
+                result.Result.Failure is null)
             {
-                DesktopArtwork completed = result.Result;
-                if (completed.Failure is null)
-                {
-                    cachedArtwork = completed;
-                    cachedArtworkLayout = items;
-                    cachedArtworkDpi = dpi;
-                    layoutUpdated = true;
-                }
+                cachedArtwork = result.Result;
+                cachedArtworkDpi = dpi;
+                layoutUpdated = true;
             }
             _ = result.Exception;
             pendingArtwork = null;
@@ -417,19 +470,24 @@ internal sealed class HiderContext : ApplicationContext
         if (!preferences.CacheIconArtwork)
             return;
         if (layoutUpdated && applyArtwork)
-            effect.SetArtwork(cachedArtworkDpi == dpi && SameArtworkLayout(cachedArtworkLayout, items) ? cachedArtwork?.Tiles : null);
-        if (items.Names is not null && pendingArtwork is null && !ReferenceEquals(requestedArtworkLayout, items))
+            effect.SetArtwork(cachedArtworkDpi == dpi ? cachedArtwork?.TilesFor(items) : null);
+        long now = Environment.TickCount64;
+        if (items.Names is not null && pendingArtwork is null &&
+            (requestedArtworkDpi != dpi || !SamePictures(requestedArtworkLayout, items) ||
+                applyArtwork && now - requestedArtworkAt > 15000)) // nobody sees a refresh while covered
         {
             requestedArtworkLayout = items;
             requestedArtworkDpi = dpi;
+            requestedArtworkAt = now;
             pendingArtwork = DesktopArtwork.ReadAsync(items, dpi, cachedArtwork);
         }
     }
 
-    private static bool SameArtworkLayout(DesktopItems? left, DesktopItems right) =>
-        left is not null && left.List == right.List && left.Monitor == right.Monitor &&
-        left.Names is not null && right.Names is not null &&
-        left.Items.AsSpan().SequenceEqual(right.Items) && left.Names.AsSpan().SequenceEqual(right.Names);
+    private long requestedArtworkAt;
+
+    private static bool SamePictures(DesktopItems? left, DesktopItems right) =>
+        left?.Names is not null && right.Names is not null && left.List == right.List &&
+        left.Names.AsSpan().SequenceEqual(right.Names) && left.Items.Select(item => item.Size).SequenceEqual(right.Items.Select(item => item.Size));
 
     private void TraceIcons(string state)
     {
@@ -442,7 +500,7 @@ internal sealed class HiderContext : ApplicationContext
     private void ShowStatus(string text, bool immediate = false)
     {
 #if NATIVE_TASKBAR_FADE
-        text = taskbarError ?? (taskbar.Suspended ? "Taskbar fade waiting for the desktop" : text);
+        text = taskbarError ?? (TaskbarWaiting is { } reason ? $"Taskbar fade: {reason}" : text);
 #endif
         if (trayStatus.Observe(text, Environment.TickCount64, immediate))
             status.Text = text;
@@ -458,7 +516,8 @@ internal sealed class HiderContext : ApplicationContext
         retrying = false;
         layoutCache.Dispose();
         snapshot = null;
-        selectionSuspended = false;
+        settling.Clear();
+        wasDragging = false;
         effect.Dispose();
     }
 
@@ -468,7 +527,9 @@ internal sealed class HiderContext : ApplicationContext
         {
             timer.Dispose();
 #if NATIVE_TASKBAR_FADE
+            events.Dispose();
             taskbar.Dispose();
+            TaskbarLog.Stop();
 #endif
             hotkey.Dispose();
             layoutCache.Dispose();

@@ -1,19 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
+    <RollForward>Major</RollForward>
+    <ApplicationIcon>assets\DesktopIconHider.ico</ApplicationIcon>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <ImplicitUsings>enable</ImplicitUsings>
     <DefineConstants Condition="'$(EnableNativeTaskbarFade)' == 'true'">$(DefineConstants);NATIVE_TASKBAR_FADE</DefineConstants>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.0.0</Version>
+    <Version>1.1.1</Version>
     <AssemblyTitle>Desktop Icon Hider</AssemblyTitle>
     <Product>Desktop Icon Hider</Product>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="assets\DesktopIconHider.ico" LogicalName="DesktopIconHider.ico" />
     <Compile Remove="tests\**\*.cs" />
-    <Compile Remove="NativeTaskbar.cs;TaskbarArtwork.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarLease.cs;TaskbarWatchdog.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
+    <Compile Remove="NativeTaskbar.cs;TaskbarArtwork.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarInputReader.cs;TaskbarLease.cs;TaskbarLog.cs;TaskbarStack.cs;TaskbarWatchdog.cs;ShellEvents.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
   </ItemGroup>
 </Project>

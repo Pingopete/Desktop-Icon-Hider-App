@@ -114,6 +114,55 @@ internal static class Native
     internal static extern uint GetDpiForSystem();
 
     [DllImport("user32.dll")]
+    internal static extern uint GetDpiForWindow(nint window);
+
+    // The system value stays fixed while a process runs. Explorer's own window
+    // follows a change of the display scale.
+    internal static uint DesktopDpi(nint list) => GetDpiForWindow(list != 0 ? list : GetShellWindow()) is not 0 and var dpi ? dpi : GetDpiForSystem();
+
+    // While a menu is open it owns the mouse, and Explorer highlights nothing new.
+    internal static bool InMenuMode(nint window)
+    {
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(GetWindowThreadProcessId(window, out _), ref info) && (info.Flags & 0x1C) != 0;
+    }
+
+    // The list captures the mouse for a selection marquee. An icon drag gives
+    // the capture to OLE instead.
+    internal static bool HasCapture(nint window)
+    {
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(GetWindowThreadProcessId(window, out _), ref info) && info.Capture == window;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        internal uint Size, Flags;
+        internal nint Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        internal Rect CaretArea;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+
+    // Time since the last keyboard or pointer input in this session.
+    internal static long InputIdleTime()
+    {
+        var info = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
+        return GetLastInputInfo(ref info) ? unchecked((uint)Environment.TickCount - info.Time) : 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LastInput
+    {
+        internal uint Size, Time;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInput info);
+
+    [DllImport("user32.dll")]
     internal static extern int GetSystemMetrics(int index);
 
     [DllImport("user32.dll")]

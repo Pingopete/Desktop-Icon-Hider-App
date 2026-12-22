@@ -22,13 +22,65 @@ internal sealed class DesktopLayoutCache : IDisposable
     internal DesktopLayoutCache() => callback = OnEvent;
     internal bool Watching => hook != 0;
     internal bool Editing => editing;
+    internal Rectangle EditBounds { get; private set; }
     internal IReadOnlySet<Rectangle> Selection => selection;
     internal bool RefreshDue(long now) => now >= refreshAt;
-    internal void Reading() => refreshAt = long.MaxValue;
+    internal void Reading()
+    {
+        long now = Environment.TickCount64;
+        while (followUps.TryPeek(out long at) && at <= now)
+            followUps.Dequeue();
+        refreshAt = followUps.TryPeek(out long next) ? next : long.MaxValue;
+    }
 
-    internal void Bind(nint handle)
+    // Moving, sorting and resizing icons raise no notification. Look a few
+    // times after the pointer action or menu that can cause it.
+    internal void Follow(long now)
+    {
+        followUps.Clear();
+        foreach (int delay in (int[])[30, 150, 500, 1200])
+            followUps.Enqueue(now + delay);
+        refreshAt = Math.Min(refreshAt, now + 30);
+    }
+    private readonly Queue<long> followUps = [];
+
+    private Task<long>? pendingMetrics;
+    private long nextMetrics;
+
+    // The spacing and image list change with the icon size, for example on
+    // Ctrl+wheel. That raises no notification either.
+    internal static long Metrics(nint list) =>
+        SendMessageTimeoutW(list, 0x1033, 0, 0, 3, 100, out nint spacing) != 0 && // LVM_GETITEMSPACING
+        SendMessageTimeoutW(list, 0x1002, 0, 0, 3, 100, out nint images) != 0 // LVM_GETIMAGELIST
+            ? ((long)spacing << 32) ^ (uint)(long)images : 0;
+
+    internal void WatchMetrics(DesktopItems items, long now)
+    {
+        if (pendingMetrics is { IsCompleted: true } read)
+        {
+            pendingMetrics = null;
+            if (read.IsCompletedSuccessfully && read.Result != 0 && items.Metrics != 0 && read.Result != items.Metrics &&
+                refreshAt == long.MaxValue)
+                Follow(now);
+            _ = read.Exception;
+        }
+        if (pendingMetrics is null && now >= nextMetrics)
+        {
+            nextMetrics = now + 250;
+            nint target = items.List;
+            pendingMetrics = Task.Run(() => Metrics(target));
+        }
+    }
+
+    internal void Bind(nint handle, IReadOnlySet<Rectangle>? selected = null)
     {
         InvalidateSelection();
+        if (list == handle && focused && selected is { } current)
+        {
+            // Same read as the new positions, so a moved icon stays selected.
+            selection.Clear();
+            selection.UnionWith(current);
+        }
         if (list == handle && Watching)
             return;
         Dispose();
@@ -56,7 +108,9 @@ internal sealed class DesktopLayoutCache : IDisposable
     {
         if (source != hook || hwnd != list || obj is not (-4 or 0))
             return;
-        if (kind is >= 0x8006 and <= 0x8009)
+        if (kind == 0x8005) // the focused label unfolds, and the previous one folds
+            refreshAt = Math.Min(refreshAt, Environment.TickCount64);
+        else if (kind is >= 0x8006 and <= 0x8009)
             InvalidateSelection();
         else if (kind <= 0x8004 || kind is 0x800B or 0x800C)
             Invalidate(Environment.TickCount64);
@@ -69,12 +123,14 @@ internal sealed class DesktopLayoutCache : IDisposable
         if (editing && !edit)
             Invalidate(now);
         editing = edit;
+        EditBounds = edit && Native.TryGetWindowBounds(field, out Rectangle bounds) ? bounds : Rectangle.Empty;
         if (editing)
             return;
         if (!active)
         {
+            // The focused title folds without a notification.
             if (focused)
-                InvalidateSelection();
+                Invalidate(now);
             focused = false;
             selection.Clear();
             return;
@@ -135,12 +191,21 @@ internal sealed class DesktopLayoutCache : IDisposable
         return new(items, version, found);
     }
 
+    internal static HashSet<Rectangle>? SelectedOf(nint list, Rectangle[] items)
+    {
+        SelectionRead read = ReadSelection(new(0, list, Rectangle.Empty, Color.Empty, items), 0);
+        return read.Rectangles;
+    }
+
     private static bool Query(nint list, uint message, int start, int flags, out int value)
     {
         nint ok = SendMessageTimeoutW(list, message, start, flags, 3, 100, out nint result);
         value = (int)result;
         return ok != 0;
     }
+
+    internal static int FocusedItem(nint hwnd) =>
+        SendMessageTimeoutW(hwnd, 0x100C, -1, 1, 3, 100, out nint index) != 0 ? (int)index : -1;
 
     internal static int ItemCount(nint hwnd) =>
         SendMessageTimeoutW(hwnd, 0x1004, 0, 0, 3, 100, out nint count) != 0 ? (int)count : -1;

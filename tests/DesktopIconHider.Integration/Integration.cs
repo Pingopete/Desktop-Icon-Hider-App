@@ -13,6 +13,10 @@ internal static partial class Integration
             return RunNativeTaskbarGuard(nativeToken);
         if (args is ["--taskbar-owner-fixture", var directory])
             return TaskbarOwnerFixture(directory);
+#if NATIVE_TASKBAR_FADE
+        if (args is ["--taskbar-sim-guard", var simToken])
+            return TaskbarSim.Guard(simToken);
+#endif
         if (args is ["--taskbar-guard-fixture", var token])
             return TaskbarGuardFixture(token);
         if (args is not [var mode, var path])
@@ -45,6 +49,15 @@ internal static partial class Integration
                 case "--artwork-pixels": RunArtworkPixels(report); break;
                 case "--taskbar-artwork-capture": RunTaskbarArtworkCapture(report, path); break;
                 case "--wide-owned": RunWideOwned(report); break;
+#if NATIVE_TASKBAR_FADE
+                case "--taskbar-states": TaskbarSim.Run(report, path, TaskbarSim.States); break;
+                case "--taskbar-windows": TaskbarSim.Run(report, path, TaskbarSim.Windows); break;
+                case "--taskbar-coverage": TaskbarSim.Run(report, path, TaskbarSim.Coverage); break;
+#endif
+                case "--icon-transitions": RunIconTransitions(report); break;
+                case "--hover-plates": RunHoverPlates(report); break;
+                case "--native-compare": RunNativeCompare(report, path); break;
+                case "--tile-compare": RunTileCompare(report, path); break;
                 case "--perf": RunPerformance(report); break;
                 case "--latency": RunVisibleLatency(report); break;
                 case "--latency-tail": RunVisibleLatency(report, FadeSettings.DefaultTailMilliseconds); break;

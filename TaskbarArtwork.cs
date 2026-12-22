@@ -108,7 +108,7 @@ internal static class TaskbarArtwork
     private static extern bool PrintWindow(nint window, nint dc, uint flags);
 }
 
-internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : IDisposable
+internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarStrip
 {
     private ArtworkSurface? surface;
     private Task<ArtworkTile?>? pending;
@@ -116,20 +116,19 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : IDisposabl
     private ArtworkTile? opaqueReference;
     private ArtworkTile? dimmedCandidate;
     private bool capturingOpaque;
-    private long nextCapture, nextPlacement;
-    private bool placed, unavailable;
-    internal bool HasArtwork => current is not null && !unavailable;
+    private long nextCapture;
+    public bool HasArtwork => current is not null;
+    internal nint Handle => surface?.Window.Handle ?? 0;
+    private int failures;
+    private long retryAt;
     internal bool Matches(TaskbarSnapshot snapshot) => snapshot.Window == original.Window && snapshot.Dock == original.Dock;
 
-    internal void Warm(long now, bool nativeIsOpaque, bool refreshWhileDimmed = false)
+    public void Warm(long now, bool nativeIsOpaque, bool refreshWhileDimmed = false)
     {
-        if (unavailable)
-            return;
-        surface ??= ArtworkSurface.TryCreate(original.Dock);
-        if (surface is null)
+        if (surface is null && now >= retryAt)
         {
-            unavailable = true;
-            return;
+            surface = ArtworkSurface.TryCreate(original.Dock);
+            retryAt = surface is null ? now + 5000 : 0;
         }
         if (pending is { IsCompleted: true } read)
         {
@@ -143,13 +142,13 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : IDisposabl
                 {
                     if (!matchesCurrent)
                         current = next;
-                    if (capturingOpaque)
-                        opaqueReference = current;
+                    opaqueReference = current; // small accepted changes must not add up
                     dimmedCandidate = null;
                 }
                 else
                 {
                     dimmedCandidate = next;
+                    nextCapture = now + 300; // confirm it soon
                 }
             }
             else
@@ -163,58 +162,47 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : IDisposabl
         }
         if ((nativeIsOpaque || refreshWhileDimmed && opaqueReference is not null) && pending is null && now >= nextCapture)
         {
-            nextCapture = now + (current is null ? 500 : dimmedCandidate is not null ? 300 : 5000);
+            nextCapture = now + (current is null ? 500 : 5000);
             capturingOpaque = nativeIsOpaque;
             pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size, nativeIsOpaque ? null : opaqueReference);
         }
     }
 
-    internal bool Present(ReadOnlySpan<byte> opacity, long now)
+    public bool Present(ReadOnlySpan<byte> opacity, long now)
     {
-        if (!HasArtwork || surface is null || current is null)
+        if (surface is null || current is null || now < retryAt)
             return false;
-
-        // The live desktop is already under this window. DWM blends the
-        // translucent Explorer artwork over it, including on an HDR output.
-        // No copy of the wallpaper or foreground window is involved.
-        if (!surface.DrawStrip(current, opacity))
-            return Fail();
-
-        if (!placed || now >= nextPlacement)
+        bool wasHidden = !Native.IsWindowVisible(surface.Window.Handle);
+        bool drawn = surface.DrawStrip(current, opacity);
+        if (drawn && WindowStack.EnsureCovers(original.Window.Hwnd, surface.Window.Handle, original.Dock))
         {
-            nint bar = original.Window.Hwnd;
-            nint anchor = Native.GetWindow(bar, Native.GwPrevious);
-            if (anchor != surface.Window.Handle)
-            {
-                bool topmost = (Native.GetWindowLong(bar, -20) & Native.WsExTopmost) != 0;
-                if (anchor == 0 && topmost)
-                    anchor = -1; // HWND_TOPMOST
-                if (!surface.Window.PlaceAfter(anchor) || Native.GetWindow(bar, Native.GwPrevious) != surface.Window.Handle)
-                    return Fail();
-            }
-            nextPlacement = now + 125;
-            placed = true;
+            failures = 0;
+            // The clock and buttons may have changed since the last visit.
+            if (wasHidden)
+                nextCapture = 0;
+            return true;
         }
-        return true;
-    }
-
-    internal void Hide()
-    {
-        if (placed)
-            surface?.Window.Hide();
-        placed = false;
-    }
-
-    private bool Fail()
-    {
-        unavailable = true;
-        Dispose();
+        // Explorer re-stacks its popups at any time. Show the native fade for
+        // this frame and try again. Keep the captured artwork.
+        failures++;
+        retryAt = now + Math.Min(5000, 50 << Math.Min(failures, 7));
+        Hide();
+        if (!drawn || failures >= 3)
+        {
+            surface.Dispose();
+            surface = null;
+        }
         return false;
+    }
+
+    public void Hide()
+    {
+        if (surface is not null && Native.IsWindowVisible(surface.Window.Handle))
+            surface.Window.Hide();
     }
 
     public void Dispose()
     {
-        placed = false;
         surface?.Dispose();
         surface = null;
     }

@@ -6,6 +6,7 @@ internal sealed class DesktopDrag
     private Point? origin;
     private bool dragging;
 
+    internal Point? Origin => origin;
     internal bool Sample(bool primaryDown, Point? pointer, bool canStart, Size threshold)
     {
         if (!primaryDown)

@@ -6,7 +6,7 @@ namespace DesktopIconHider;
 // pixels are submitted. The live wallpaper and native icons remain separate.
 internal sealed unsafe class ArtworkSurface : IDisposable
 {
-    internal readonly record struct Frame(ArtworkTile Tile, byte Opacity);
+    internal readonly record struct Frame(ArtworkTile Tile, byte Opacity, ArtworkTile? Plate = null);
     private readonly Dictionary<Rectangle, Frame> shown = [];
     private readonly Rectangle bounds;
     private ArtworkTile? stripTile;
@@ -47,6 +47,8 @@ internal sealed unsafe class ArtworkSurface : IDisposable
         finally { surface?.Dispose(); }
     }
 
+    internal IReadOnlyDictionary<Rectangle, Frame> Shown => shown;
+
     internal bool Draw(IReadOnlyDictionary<Rectangle, Frame> next)
     {
         Rectangle dirty = Rectangle.Empty;
@@ -61,6 +63,7 @@ internal sealed unsafe class ArtworkSurface : IDisposable
             return true;
 
         var buffer = new Span<int>((void*)pixels, bounds.Width * bounds.Height);
+        dirty = Rectangle.Intersect(dirty, bounds);
         dirty.Offset(-bounds.X, -bounds.Y);
         for (int y = dirty.Top; y < dirty.Bottom; y++)
             buffer.Slice(y * bounds.Width + dirty.X, dirty.Width).Clear();
@@ -75,11 +78,18 @@ internal sealed unsafe class ArtworkSurface : IDisposable
             {
                 int from = (y - relative.Y) * relative.Width + intersection.X - relative.X;
                 int to = y * bounds.Width + intersection.X;
-                if (frame.Opacity == 255)
-                    frame.Tile.Pixels.AsSpan(from, intersection.Width).CopyTo(buffer.Slice(to, intersection.Width));
-                else
-                    for (int x = 0; x < intersection.Width; x++)
-                        buffer[to + x] = ArtworkBitmap.ScalePixel(frame.Tile.Pixels[from + x], frame.Opacity);
+                Span<int> row = buffer.Slice(to, intersection.Width);
+                ReadOnlySpan<int> art = frame.Tile.Pixels.AsSpan(from, intersection.Width);
+                ReadOnlySpan<int> plate = frame.Plate is null ? default : frame.Plate.Pixels.AsSpan(from, intersection.Width);
+                for (int x = 0; x < row.Length; x++)
+                {
+                    // Blend first and scale the result, so the plate fades with its icon.
+                    int pixel = plate.IsEmpty ? art[x] : ArtworkBitmap.Over(art[x], plate[x]);
+                    if (frame.Opacity != 255)
+                        pixel = ArtworkBitmap.ScalePixel(pixel, frame.Opacity);
+                    // An unfolded title can reach into the icon below.
+                    row[x] = row[x] == 0 ? pixel : ArtworkBitmap.Over(pixel, row[x]);
+                }
             }
         }
         if (!Present(dirty))

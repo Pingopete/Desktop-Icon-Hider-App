@@ -31,6 +31,7 @@ internal static partial class Integration
         var items = new DesktopItems(host.Handle, icons.Handle, area, icons.BackColor, DesktopItems.ReadBounds(icons.Handle));
         Check(items.Items.Length == 3, "Unexpected sample icon layout.");
         CheckIconSmoothing(items, area);
+        CheckSelectionIdle(report, items, area);
         using var effect = new FadeEffect();
         Check(effect.Update(items, area, 1) && effect.Count == 3, "Sample layout unavailable.");
         var radius = FadeSettings.Radius(1, area.Size);
@@ -270,6 +271,71 @@ internal static partial class Integration
         Hover(center);
         Check(effect.CachedArtworkCount == 0 && !Masked(cached), "Disabling cached artwork did not restore normal fading.");
         report.AppendLine("PASS: cached icons render above live wallpaper masks and restore native selection, drag, rename and normal fading.");
+    }
+
+    private static void CheckSelectionIdle(StringBuilder report, DesktopItems items, Rectangle area)
+    {
+        using var backdrop = new IconCover(area, Color.SteelBlue);
+        Check(backdrop.SetOpacity(255) && backdrop.PlaceAfter(items.Desktop), "Could not prepare the idle selection wallpaper.");
+        var layer = new WallpaperEngineLayer(backdrop.Handle, backdrop.Handle, Native.WindowProcess(backdrop.Handle), area);
+        Rectangle first = items.Items[0], second = items.Items[1];
+        var radius = new FadeRadius(35);
+        const int duration = 600;
+        foreach (var (live, cached, smoothing) in new[] { (false, false, 0), (false, false, 200), (true, false, 0), (true, true, 200) })
+        {
+            string mode = $"live wallpaper {live}, cached artwork {cached}, smoothing {smoothing} ms";
+            using var effect = new FadeEffect(() => items.Desktop);
+            Check(effect.Update(live ? items with { Background = Color.Empty, Live = layer } : items, area, 1),
+                "Could not arrange the selected icons.");
+            if (cached)
+                effect.SetArtwork(items.Items.ToDictionary(item => item, item => new ArtworkTile(item.Size,
+                    Enumerable.Repeat(Color.Orange.ToArgb(), item.Width * item.Height).ToArray())));
+            // The pointer rests on another display, away from every icon.
+            Point pointer = new(area.Left - 60, area.Top - 60);
+            void Frame(int idle = duration)
+            {
+                Point sampled = pointer;
+                Check(effect.Apply(area, sampled, out bool over, radius, 500, live ? () => sampled : null, idle, smoothing) && !over,
+                    $"The idle selection frame failed at {effect.Failure} with {mode}.");
+                Application.DoEvents();
+                Thread.Sleep(8);
+            }
+            byte Cover(Rectangle item) => ComposedOpacity(ReadOwnCovers(area).Where(tile => tile.Handle != backdrop.Handle), TileCenter(item));
+            void Rest(int milliseconds, int idle = duration)
+            {
+                var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                while (elapsed.ElapsedMilliseconds < milliseconds)
+                    Frame(idle);
+            }
+
+            Rest(400);
+            effect.SetSelection(new HashSet<Rectangle> { first });
+            Rest(120);
+            Check(Cover(first) == 0 && Cover(second) == 255, $"A new selection was not shown at once with {mode}.");
+            Rest(IdleFade.DelayMilliseconds - 1100);
+            Check(Cover(first) == 0, $"The selection dimmed before the idle delay with {mode}.");
+            var shades = new List<byte>();
+            Check(PumpUntil(() =>
+            {
+                Frame();
+                shades.Add(Cover(first));
+                return shades[^1] == 255;
+            }), $"A resting pointer left the selected icon lit with {mode}.");
+            Check(shades.Distinct().Count() >= 6 && shades.Zip(shades.Skip(1)).All(pair => pair.Second >= pair.First),
+                $"The selected icon flickered or skipped its fade with {mode}: {string.Join(' ', shades.Distinct())}.");
+
+            pointer.X++;
+            Frame();
+            Check(Cover(first) == 0 && Cover(second) == 255, $"Pointer movement did not wake the selection with {mode}.");
+            Rest(IdleFade.DelayMilliseconds + duration + 500);
+            Check(Cover(first) == 255, $"The selection did not fade a second time with {mode}.");
+            effect.SetSelection(new HashSet<Rectangle> { second });
+            Rest(400);
+            Check(Cover(second) == 0 && Cover(first) == 255, $"A keyboard selection stayed hidden with {mode}.");
+            Rest(IdleFade.DelayMilliseconds + duration + 300, idle: 0);
+            Check(Cover(second) == 0, $"The selection dimmed with idle fade off and {mode}.");
+            report.AppendLine($"PASS: idle selection fades through {shades.Distinct().Count()} shades and wakes with {mode}.");
+        }
     }
 
     private static void CheckIconSmoothing(DesktopItems items, Rectangle area)

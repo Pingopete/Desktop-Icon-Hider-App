@@ -221,6 +221,8 @@ internal static partial class Integration
                 input = new(near, false, false);
                 Check(PumpUntil(() => shell.State().Alpha == half), "An exposed pointer did not fade in the bar.");
                 input = input with { Hold = true, OverApp = true };
+                Check(PumpUntil(() => shell.State().Alpha == 255), "An open menu was hidden by the window under the pointer.");
+                input = input with { Hold = false, FocusedIdle = 0 };
                 Check(PumpUntil(() => shell.State().Alpha == 0), "Hovering an app left the taskbar visible.");
                 input = new(null, false, false);
                 Thread.Sleep(25);
@@ -229,40 +231,56 @@ internal static partial class Integration
                 input = new(new Point(near.X, original.Dock.Bottom - 1), false, false);
                 Check(PumpUntil(() => shell.State().Alpha == 255), "The bottom edge did not reopen the taskbar.");
             }
-            controller.Configure(new(1));
             report.AppendLine("PASS: both taskbar modes hide over apps, clear their tails and reopen at the edge.");
-            input = input with { Fullscreen = true };
-            Check(PumpUntil(() => controller.Suspended) && controller.Active && !File.Exists(journal) &&
-                shell.State().Alpha == 255 && shell.State().Snapshot.AppBarState == original.AppBarState,
-                "Fullscreen failed to restore the native bar while preserving opt-in.");
-            input = new(new Point(300, original.Dock.Top - 96), false, false);
-            shell.Write(new(original with { Original = original.Dock with { Y = original.Dock.Bottom } }, 255, 0));
-            long settle = Environment.TickCount64 + 700;
-            while (Environment.TickCount64 < settle)
+            foreach (bool local in new[] { false, true })
             {
+                controller.Configure(new(1, IdleFadeMilliseconds: 1000, LocalTaskbarFade: local));
+                input = new(null, false, false, FocusedIdle: 0);
+                Check(PumpUntil(() => shell.State().Alpha == 255), "A newly focused taskbar was not shown.");
+                input = input with { FocusedIdle = IdleFade.DelayMilliseconds + 500 };
+                Check(PumpUntil(() => shell.State().Alpha == 128), "A focused taskbar skipped its idle fade.");
+                input = input with { FocusedIdle = IdleFade.DelayMilliseconds + 1000 };
+                Check(PumpUntil(() => shell.State().Alpha == 0), "A focused taskbar stayed lit without input.");
+                input = input with { Hold = true };
+                Check(PumpUntil(() => shell.State().Alpha == 255), "An open menu did not keep the taskbar visible.");
+                input = input with { Hold = false };
+                Check(PumpUntil(() => shell.State().Alpha == 0), "Closing the menu left an idle taskbar lit.");
+                input = input with { FocusedIdle = 0 };
+                Check(PumpUntil(() => shell.State().Alpha == 255), "New input did not wake the focused taskbar.");
+                controller.Configure(new(1, IdleFadeMilliseconds: 0, LocalTaskbarFade: local));
+                input = input with { FocusedIdle = 60000 };
+                Thread.Sleep(60);
                 Application.DoEvents();
-                Thread.Sleep(15);
+                Check(shell.State().Alpha == 255, "Turning idle fade off did not keep the focused taskbar visible.");
             }
-            Check(controller.Suspended && controller.Active && !File.Exists(journal) && shell.State().Changes == 0,
-                "A temporary off-screen appbar cancelled the fade or was modified before it settled.");
-            shell.Write(new(original, 255, 0));
-            Check(PumpUntil(() => !controller.Suspended && shell.State().Alpha == 255 - new FadeRadius(180).CoverAtDistance(96)) && File.Exists(journal),
-                "Returning from fullscreen did not reapply the gradient.");
+            report.AppendLine("PASS: a focused taskbar fades without input, wakes on input and stays open for menus in both modes.");
+            controller.Configure(new(1));
+            input = new(new Point(near.X, original.Dock.Bottom - 1), false, false);
+            Check(PumpUntil(() => shell.State().Alpha == 255), "The taskbar did not return to pointer control.");
+            input = input with { Fullscreen = true };
+            Check(PumpUntil(() => shell.State().Alpha == 0 && shell.State().Snapshot.Original == original.Hidden) && !controller.Suspended &&
+                File.Exists(journal), "Fullscreen did not put the leased bar out of the way.");
+            int parked = shell.State().Changes;
+            Thread.Sleep(200); Application.DoEvents();
+            Check(shell.State().Changes == parked, "The bar was touched again during fullscreen.");
+            input = new(new Point(300, original.Dock.Top - 96), false, false);
+            Check(PumpUntil(() => shell.State().Alpha == half && shell.State().Snapshot.Original == original.Dock), "Returning from fullscreen did not reapply the fade.");
             shell.Write(shell.State() with { Alpha = 77 });
-            Check(PumpUntil(() => controller.Suspended && !File.Exists(journal)),
-                "A shell opacity reset did not trigger recovery.");
-            Check(PumpUntil(() => !controller.Suspended && controller.Active && shell.State().Alpha == half && File.Exists(journal)),
-                "Fade failed to reconnect after a shell opacity reset.");
+            Check(PumpUntil(() => shell.State().Alpha == half) && !controller.Suspended, "A shell opacity reset was not repaired in place.");
             report.AppendLine("PASS: taskbar resumes after a delayed appbar transition and a transient Explorer opacity reset.");
             input = input with { Fullscreen = true };
-            Check(PumpUntil(() => controller.Suspended) && controller.Toggle(false) is null &&
-                !controller.Active && !File.Exists(journal), "Disabling while suspended left a lease.");
+            Check(PumpUntil(() => shell.State().Alpha == 0) && controller.Toggle(false) is null && !controller.Active && !File.Exists(journal) &&
+                shell.State().Alpha == 255, "Disabling during fullscreen left a lease.");
+            shell.Write(new(original, 255, 0));
             Check(controller.Toggle(true) is null && controller.Suspended && !File.Exists(journal),
                 "Starting during fullscreen changed the native taskbar.");
             shell.Write(new(original with { Conflict = true }, 255, 0));
             input = input with { Fullscreen = false };
-            Check(PumpUntil(() => !controller.Active) && !File.Exists(journal) && shell.State().Changes == 0,
+            Thread.Sleep(400); Application.DoEvents();
+            Check(controller.Active && controller.Suspended && !File.Exists(journal) && shell.State().Changes == 0,
                 "An incompatible taskbar was modified on resume.");
+            shell.Write(new(original, 255, 0));
+            Check(PumpUntil(() => !controller.Suspended && File.Exists(journal)), "The fade did not return by itself.");
             report.AppendLine("PASS: topmost changes, fullscreen suspension, automatic fade resumption, manual disable and ownership changes.");
         }
         finally
@@ -287,6 +305,7 @@ internal static partial class Integration
             {
                 if (fullscreen)
                 {
+                    Thread.Sleep(300);
                     Check(PumpUntil(() => taskbar.Suspended) && shell.State().Changes == 0 && !File.Exists(journal),
                         "A normal launch over fullscreen touched the taskbar.");
                     input = input with { Fullscreen = false };
@@ -469,7 +488,7 @@ internal static partial class Integration
             RestorePosition(window, dock);
             return State().Snapshot.Original == dock;
         }
-        public void RestorePosition(TaskbarWindow window, Rectangle original)
+        public void RestorePosition(TaskbarWindow window, Rectangle original, bool wait = true)
         {
             Record current = State();
             if (current.Snapshot.Window == window && current.Snapshot.Original != original)

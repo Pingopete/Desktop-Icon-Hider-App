@@ -15,7 +15,14 @@ internal sealed class IdleFade
             return 255;
         }
 
-        double progress = Math.Clamp((now - lastMotion - DelayMilliseconds) / (double)duration, 0, 1);
+        return Strength(now - lastMotion, duration);
+    }
+
+    internal static byte Strength(long resting, int duration)
+    {
+        if (duration <= 0)
+            return 255;
+        double progress = Math.Clamp((resting - DelayMilliseconds) / (double)duration, 0, 1);
         return (byte)Math.Round(255 * (1 - progress * progress * (3 - 2 * progress)));
     }
 

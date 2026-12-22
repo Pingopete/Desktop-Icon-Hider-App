@@ -27,7 +27,7 @@ internal static partial class Integration
         string? prior = Environment.GetEnvironmentVariable(NativeTrialDirectory);
         var input = new TaskbarInput(null, false, false);
         using var controller = new TaskbarFadeController(shell, journal, "--native-taskbar-guard", _ => input);
-        controller.Stopped += reason => report.AppendLine(reason);
+        controller.StatusChanged += () => report.AppendLine(controller.Status);
 
         try
         {

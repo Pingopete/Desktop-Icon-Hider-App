@@ -52,26 +52,15 @@ internal sealed class TaskbarLease(ITaskbarShell shell, TaskbarSnapshot original
 
     internal bool Restore(bool legacyAutoHide = false)
     {
+        // Visibility first, and without the shell API: this is the part a
+        // user cannot repair. A replaced HWND took our changes with it.
+        bool styleClean = ReleaseStyle();
         TaskbarSnapshot? current = shell.Read();
         if (current is null)
             return false;
-
+        if (!styleClean)
+            return false;
         bool sameWindow = current.Window with { Dpi = original.Window.Dpi } == original.Window;
-        if (sameWindow && (current.ExtendedStyle & Layered) != 0)
-        {
-            // The lease added WS_EX_LAYERED. Explorer can independently
-            // change topmost or other bits, so remove only our bit on the
-            // original HWND and preserve the shell's current style.
-            if (current.ExtendedStyle != (original.ExtendedStyle | Layered) &&
-                !shell.ReadAlpha(original.Window, out _))
-                return false;
-            if (AutoHide && SameTopologyAndDock(current) && !current.Conflict && current.AppBarState == original.AppBarState &&
-                (!Native.GetCursorPos(out Point position) || !original.Dock.Contains(position)))
-                shell.RestorePosition(original.Window, original.Original);
-            shell.SetAlpha(original.Window, 255);
-            if (!shell.SetLayered(original.Window, current.ExtendedStyle, false))
-                return false;
-        }
 
         // Only pre-upgrade journals can own an auto-hide change. Respect an
         // independent user change made while this version was running.
@@ -92,6 +81,15 @@ internal sealed class TaskbarLease(ITaskbarShell shell, TaskbarSnapshot original
             !shell.SetAutoHide(current.Window, original.AppBarState))
             return false;
 
+        // With auto-hide the lease never changed a work area, and the bar is
+        // already released. Other programs own any difference that is left.
+        if (AutoHide && !legacyAutoHide)
+        {
+            if (sameWindow && Native.GetCursorPos(out Point at) && !original.Dock.Contains(at))
+                shell.RestorePosition(original.Window, original.Hidden);
+            return true;
+        }
+
         if (!WaitFor(() => shell.Read() is { } state && SameTopologyAndDock(state) &&
             state.AppBarState == original.AppBarState))
             return false;
@@ -99,7 +97,6 @@ internal sealed class TaskbarLease(ITaskbarShell shell, TaskbarSnapshot original
             state.Primary.Work == original.Primary.Work))
         {
             if (shell.Read() is not { } remaining || !SameTopologyAndDock(remaining) || remaining.Conflict ||
-                !original.SameSecondaryWork(remaining) ||
                 (remaining.Primary.Work != remaining.Primary.Bounds && remaining.Primary.Work != remaining.Reserved) ||
                 !shell.SetWorkArea(original.Primary.Work))
                 return false;
@@ -107,11 +104,26 @@ internal sealed class TaskbarLease(ITaskbarShell shell, TaskbarSnapshot original
 
         if (sameWindow && original.Window.Dpi == current.Window.Dpi &&
             Native.GetCursorPos(out Point cursor) && !original.Dock.Contains(cursor))
-            shell.RestorePosition(original.Window, original.Original);
+            shell.RestorePosition(original.Window, original.Hidden);
 
         return shell.Read() is { } final && SameTopologyAndDock(final) && final.AppBarState == original.AppBarState &&
-            final.Primary.Work == original.Primary.Work && original.SameSecondaryWork(final) &&
+            final.Primary.Work == original.Primary.Work &&
             (!sameWindow || (final.ExtendedStyle & Layered) == 0);
+    }
+
+    private bool ReleaseStyle()
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (shell.Observe(original.Window) is not { } bar || !bar.Layered)
+                return true;
+            if (AutoHide && (!Native.GetCursorPos(out Point position) || !original.Dock.Contains(position)))
+                shell.RestorePosition(original.Window, original.Hidden);
+            shell.SetAlpha(original.Window, 255);
+            if (shell.SetLayered(original.Window, bar.ExtendedStyle, false))
+                return true;
+        }
+        return false;
     }
 
     private bool SameLeaseSite(TaskbarSnapshot current) =>

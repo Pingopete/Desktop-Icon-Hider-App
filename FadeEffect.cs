@@ -17,7 +17,14 @@ internal sealed class FadeEffect : IDisposable
     private readonly Dictionary<Rectangle, ArtworkTile> artworkTiles = [];
     private readonly Dictionary<Rectangle, ArtworkSurface.Frame> artworkFrame = [];
     private ArtworkSurface? artworkSurface;
-    private Rectangle artworkBounds;
+    private Rectangle artworkBounds, artworkArea;
+    private Rectangle? hot;
+    // Explorer draws these itself for now: a rename, a marquee, a drop target.
+    private readonly HashSet<Rectangle> native = [];
+    private readonly HashSet<Point> handedOver = [];
+    // The focused title can be longer than its icon's normal bounds.
+    private Rectangle focusItem, focusWhole, strip;
+    private uint plateDpi = 96;
     private readonly VisibilityTail tail = new();
     private readonly Dictionary<Rectangle, double> smoothed = [];
     private bool tailFading, smoothingActive, smoothingEnabled;
@@ -26,6 +33,8 @@ internal sealed class FadeEffect : IDisposable
     private double smoothingStep;
     private readonly HashSet<Rectangle> selected = [];
     private readonly IdleFade idle = new();
+    private readonly IdleFade selectionIdle = new();
+    private byte selectionStrength = 255;
     private byte lastStrength;
     private readonly Dictionary<Rectangle, byte> displayedTailBands = [];
     private readonly BandWindow?[] bands = new BandWindow?[FadeBands.Opaque + 1];
@@ -65,6 +74,10 @@ internal sealed class FadeEffect : IDisposable
         this.foregroundWindow = foregroundWindow ?? Native.GetForegroundWindow;
     }
 
+    // A held button keeps the current highlight and cannot start another one,
+    // as while Explorer or another app has the mouse captured.
+    internal bool PointerHeld { get; set; }
+    internal Rectangle? HotItem => hot;
     internal int Count => layout.Count;
     internal int CachedArtworkCount => artworkTiles.Count;
     internal string? Failure { get; private set; }
@@ -95,39 +108,61 @@ internal sealed class FadeEffect : IDisposable
         background = items.Background;
         picture = items.Picture;
         live = items.Live;
-        int pad = (int)Math.Ceiling(3 * scale);
+        plateDpi = (uint)Math.Round(96 * scale);
+        // Explorer never paints outside an item's bounds. A plain cover needs no
+        // margin, but the magnifier softens the edges of its window region.
+        int pad = live is null ? 0 : (int)Math.Ceiling(3 * scale);
         var next = new Dictionary<Rectangle, Rectangle>();
         foreach (Rectangle item in items.Items)
         {
-            if (scope.Contains(item))
+            if (scope.IntersectsWith(item))
                 next.TryAdd(Rectangle.Intersect(scope, Rectangle.Inflate(item, pad, pad)), item);
         }
-        if (next.Count == layout.Count && next.All(entry => layout.TryGetValue(entry.Key, out Rectangle original) && original == entry.Value))
+        Rectangle extra = Rectangle.Empty;
+        if (items.FocusedWhole.Height > items.Focused.Height)
+        {
+            int bottom = Math.Min(scope.Bottom, items.FocusedWhole.Bottom);
+            foreach (Rectangle item in next.Values)
+                if (item != items.Focused && item.IntersectsWith(items.FocusedWhole) && item.Top >= items.Focused.Bottom)
+                    bottom = Math.Min(bottom, item.Top); // that icon's own mask continues from here
+            if (bottom > items.Focused.Bottom)
+                extra = Rectangle.Intersect(scope, Rectangle.FromLTRB(items.Focused.Left - pad, items.Focused.Bottom,
+                    items.Focused.Right + pad, bottom == items.FocusedWhole.Bottom ? bottom + pad : bottom));
+        }
+        if (extra == strip && focusItem == items.Focused && focusWhole == items.FocusedWhole && next.Count == layout.Count &&
+            next.All(entry => layout.TryGetValue(entry.Key, out Rectangle original) && original == entry.Value))
             return true;
+        (strip, focusItem, focusWhole) = (extra, items.Focused, items.FocusedWhole);
 
-        tail.Clear();
-        smoothed.Clear();
-        displayedTailBands.Clear();
+        foreach (Rectangle gone in layout.Keys.Where(key => !next.TryGetValue(key, out Rectangle item) || item != layout[key]).ToArray())
+        {
+            tail.Remove(gone);
+            smoothed.Remove(gone);
+            displayedTailBands.Remove(gone);
+        }
         layout = next;
         layoutChanged = true;
         if (live is not null)
         {
-            Rectangle bounds = layout.Count == 0 ? Rectangle.Empty : layout.Keys.Aggregate(Rectangle.Union);
-            if (bandBounds != bounds && (bounds.IsEmpty || !scope.Contains(bandBounds) || !bandBounds.Contains(bounds)))
+            Rectangle bounds = SurfaceBounds(scope);
+            if (bandBounds != bounds)
             {
                 ClearBands();
                 bandBounds = bounds;
             }
+            artworkArea = bounds;
             return true;
         }
 
-        foreach (Rectangle bounds in covers.Keys.Where(bounds => !next.ContainsKey(bounds)).ToArray())
+        artworkArea = SurfaceBounds(scope);
+        Rectangle[] wanted = strip.IsEmpty ? [.. next.Keys] : [.. next.Keys, strip];
+        foreach (Rectangle bounds in covers.Keys.Where(bounds => !wanted.Contains(bounds)).ToArray())
         {
             covers[bounds].Dispose();
             covers.Remove(bounds);
             placementChecked = false;
         }
-        foreach (Rectangle bounds in next.Keys)
+        foreach (Rectangle bounds in wanted)
         {
             if (!covers.ContainsKey(bounds))
             {
@@ -137,6 +172,10 @@ internal sealed class FadeEffect : IDisposable
         }
         return true;
     }
+
+    // Fixed windows: only regions and pixels follow the icons. They stay just
+    // short of the display so Windows cannot take one for a full-screen app.
+    private static Rectangle SurfaceBounds(Rectangle scope) => scope with { Width = scope.Width - 1, Height = scope.Height - 1 };
 
     internal bool Apply(Rectangle scope, Point? pointer, out bool overDesktop, FadeRadius radius,
         int tailMilliseconds = 0, Func<Point?>? latest = null, int idleFadeMilliseconds = 0, int smoothingMilliseconds = 0)
@@ -160,6 +199,7 @@ internal sealed class FadeEffect : IDisposable
         overDesktop = exposed.HasValue;
 
         long now = Environment.TickCount64;
+        SampleSelection(pointer, idleFadeMilliseconds, now);
         bool blocked = pointer is Point raw && scope.Contains(raw) && !exposed.HasValue;
         if (live is not null)
             return ApplyLive(scope, exposed, radius, tailMilliseconds, idleFadeMilliseconds, smoothingMilliseconds,
@@ -167,6 +207,7 @@ internal sealed class FadeEffect : IDisposable
 
         if (!Arrange(covers.Values))
             return false;
+        SampleHover(scope, exposed);
         byte strength = idle.Sample(exposed, idleFadeMilliseconds, now);
         int duration = blocked ? 0 : tailMilliseconds;
         int smoothing = blocked ? 0 : smoothingMilliseconds;
@@ -176,15 +217,22 @@ internal sealed class FadeEffect : IDisposable
         layoutChanged = false;
         BeginFadeFrame(exposed, radius, strength, idleFadeMilliseconds, duration, smoothing, now);
         artworkFrame.Clear();
+        handedOver.Clear();
+        var opacities = new List<(Rectangle Bounds, byte Opacity)>(layout.Count + 1);
         foreach ((Rectangle bounds, Rectangle item) in layout)
         {
             byte opacity = GetCoverOpacity(bounds, item, exposed, radius, duration, now, strength, out _);
             if (UseCachedArtwork(item, opacity))
                 opacity = 255;
+            opacities.Add((bounds, opacity));
+            if (item == focusItem && !strip.IsEmpty)
+                opacities.Add((strip, opacity));
+        }
+        bool drawn = DrawHandover();
+        foreach (var (bounds, opacity) in opacities)
             if (!covers[bounds].SetOpacity(opacity))
                 return false;
-        }
-        DrawArtwork();
+        layoutChanged = !(DrawArtwork() && drawn);
         return true;
     }
 
@@ -227,8 +275,90 @@ internal sealed class FadeEffect : IDisposable
             return;
         selected.Clear();
         selected.UnionWith(selection);
+        selectionIdle.Reset();
         layoutChanged = true;
     }
+
+    // A selected icon is lit wherever the pointer is, so any pointer movement
+    // keeps it awake. A new selection, e.g. from the arrow keys, also does.
+    private void SampleSelection(Point? pointer, int duration, long now)
+    {
+        byte strength = selectionIdle.Sample(pointer ?? new Point(int.MinValue, int.MinValue), duration, now);
+        layoutChanged |= selected.Count != 0 && strength != selectionStrength;
+        selectionStrength = strength;
+    }
+
+    internal void SetNative(IReadOnlySet<Rectangle> items)
+    {
+        if (native.SetEquals(items))
+            return;
+        native.Clear();
+        native.UnionWith(items);
+        layoutChanged = true;
+    }
+
+    // While another window covers the desktop: every icon stays masked, so the
+    // desktop can come back at any moment without showing all of them.
+    internal bool MaskAll()
+    {
+        idle.Reset();
+        selectionIdle.Reset();
+        tail.Clear();
+        smoothed.Clear();
+        lastFadeFrame = 0;
+        displayedTailBands.Clear();
+        native.Clear();
+        hot = null;
+        layoutChanged = true;
+        artworkFrame.Clear();
+        foreach (IconCover cover in covers.Values)
+            if (!cover.SetOpacity(255))
+                return false;
+        BandWindow? opaque = bands[FadeBands.Opaque];
+        if (opaque is not null && opaque.Window.LiveReady(Environment.TickCount64))
+        {
+            var desired = new HashSet<Rectangle>?[FadeBands.Opaque + 1];
+            desired[FadeBands.Opaque] = [.. layout.Keys];
+            if (!strip.IsEmpty)
+                desired[FadeBands.Opaque]!.Add(strip);
+            Span<byte> alpha = stackalloc byte[FadeBands.Opaque + 1];
+            alpha.Clear();
+            alpha[FadeBands.Opaque] = 255;
+            if (!ApplyRegions(desired, alpha, false))
+                return false;
+            foreach (BandWindow band in bands.OfType<BandWindow>())
+                band.LastRepaint = 0;
+        }
+        DrawArtwork();
+        return true;
+    }
+
+    private void SampleHover(Rectangle scope, Point? pointer)
+    {
+        Rectangle? next = null;
+        if (artworkTiles.Count != 0 && pointer is Point point && IsExposedDesktop(scope, point) && !Native.InMenuMode(desktop))
+        {
+            foreach (var (item, tile) in artworkTiles)
+            {
+                if (item.Contains(point) && tile.HitTest(new Point(point.X - item.X, point.Y - item.Y)))
+                {
+                    if (!PointerHeld || hot == item)
+                        next = item;
+                    break;
+                }
+            }
+        }
+        layoutChanged |= next != hot;
+        hot = next;
+    }
+
+    private PlateState PlateFor(Rectangle item) => (hot == item, selected.Contains(item)) switch
+    {
+        (true, true) => PlateState.HotSelected,
+        (true, false) => PlateState.Hot,
+        (false, true) => PlateState.Selected,
+        _ => PlateState.None
+    };
 
     internal void SetArtwork(IReadOnlyDictionary<Rectangle, ArtworkTile>? tiles)
     {
@@ -247,7 +377,7 @@ internal sealed class FadeEffect : IDisposable
         if (planned.Count == artworkTiles.Count && planned.All(p =>
             artworkTiles.TryGetValue(p.Key, out ArtworkTile? old) && old == p.Value))
             return;
-        Rectangle bounds = planned.Count == 0 ? Rectangle.Empty : planned.Keys.Aggregate(Rectangle.Union);
+        Rectangle bounds = planned.Count == 0 ? Rectangle.Empty : artworkArea;
         if (bounds != artworkBounds)
         {
             RemoveArtwork();
@@ -268,6 +398,8 @@ internal sealed class FadeEffect : IDisposable
         artworkSurface?.Dispose();
         artworkSurface = null;
         artworkBounds = Rectangle.Empty;
+        hot = null;
+        IconPlate.Clear();
         artworkTiles.Clear();
         artworkFrame.Clear();
         placementChecked = false;
@@ -277,11 +409,45 @@ internal sealed class FadeEffect : IDisposable
 
     private bool UseCachedArtwork(Rectangle item, byte coverOpacity)
     {
-        if (selected.Contains(item) || !artworkTiles.TryGetValue(item, out ArtworkTile? tile))
+        bool held = selected.Contains(item);
+        if (native.Contains(item) || !artworkTiles.TryGetValue(item, out ArtworkTile? tile) || (held && !tile.Exact))
+        {
+            handedOver.Add(item.Location);
             return false;
+        }
+        if (held && item == focusItem)
+        {
+            ArtworkTile whole = tile.Unfolded ?? tile;
+            if (whole.Size == focusWhole.Size)
+                tile = whole;
+            else if (tile.Size != focusWhole.Size)
+            {
+                handedOver.Add(item.Location); // wrapped differently from Explorer
+                return false;
+            }
+        }
         if (coverOpacity != 255)
-            artworkFrame[item] = new(tile, (byte)(255 - coverOpacity));
+            artworkFrame[new Rectangle(item.Location, tile.Size)] =
+                new(tile, (byte)(255 - coverOpacity), IconPlate.For(tile.Size, PlateFor(item), plateDpi));
         return true;
+    }
+
+    // When Explorer takes an icon back, or hands it over, both pictures are up
+    // for an instant. The other order would show bare wallpaper instead.
+    private bool DrawHandover()
+    {
+        if (artworkSurface is null)
+            return true;
+        var leaving = artworkSurface.Shown.Where(entry => !artworkFrame.ContainsKey(entry.Key) && handedOver.Contains(entry.Key.Location)).ToArray();
+        if (leaving.Length == 0)
+            return DrawArtwork();
+        var both = new Dictionary<Rectangle, ArtworkSurface.Frame>(artworkFrame);
+        foreach (var (area, frame) in leaving)
+            both[area] = frame;
+        if (artworkSurface.Draw(both))
+            return true;
+        RemoveArtwork();
+        return false;
     }
 
     private bool DrawArtwork()
@@ -297,7 +463,8 @@ internal sealed class FadeEffect : IDisposable
     private byte GetCoverOpacity(Rectangle bounds, Rectangle item, Point? pointer, FadeRadius radius, int duration, long now,
         byte strength, out bool releasing)
     {
-        if (selected.Contains(item))
+        bool held = selected.Contains(item);
+        if (native.Contains(item) || held && selectionStrength == 255)
         {
             tail.Remove(bounds);
             if (smoothingEnabled)
@@ -308,9 +475,15 @@ internal sealed class FadeEffect : IDisposable
         }
         byte brightness = pointer is Point point ? (byte)(255 - radius.CoverOpacity(item, point)) : (byte)0;
         byte target = FadeRadius.WithStrength(brightness, strength);
+        bool dimming = strength < 255;
+        if (held && selectionStrength >= target)
+        {
+            target = selectionStrength;
+            dimming = true;
+        }
         // Idle dimming has its own deadline. Keep only the dimmed brightness
         // in the movement history so waking up cannot revive a departed icon.
-        byte shown = duration == 0 ? target : tail.Sample(bounds, target, duration, now, allowTail: strength == 255);
+        byte shown = duration == 0 ? target : tail.Sample(bounds, target, duration, now, allowTail: !dimming);
         tailFading |= shown > target;
         if (smoothingEnabled)
         {
@@ -322,7 +495,7 @@ internal sealed class FadeEffect : IDisposable
             smoothingActive |= level != shown;
             shown = (byte)Math.Round(level);
         }
-        releasing = strength < 255 || shown > target;
+        releasing = dimming || shown > target;
         return (byte)(255 - shown);
     }
 
@@ -337,11 +510,13 @@ internal sealed class FadeEffect : IDisposable
     internal bool SuspendForSelection()
     {
         idle.Reset();
+        selectionIdle.Reset();
         tail.Clear();
         smoothed.Clear();
         lastFadeFrame = 0;
         displayedTailBands.Clear();
         layoutChanged = true;
+        hot = null;
         artworkFrame.Clear();
         DrawArtwork();
         foreach (IconCover cover in covers.Values)
@@ -354,7 +529,7 @@ internal sealed class FadeEffect : IDisposable
             if (!band.Window.SetOpacity(0))
                 return false;
             band.Region.Clear();
-            band.Window.InvalidateLiveFrame();
+            band.LastRepaint = 0;
         }
         return true;
     }
@@ -447,6 +622,7 @@ internal sealed class FadeEffect : IDisposable
         if (blocked)
             duration = smoothing = 0;
         frameTime = Environment.TickCount64;
+        SampleHover(scope, pointer);
         byte strength = idle.Sample(pointer, idleDuration, frameTime);
         int opaque = FadeBands.Opaque;
         BandWindow opaqueBand = bands[opaque]!;
@@ -462,13 +638,18 @@ internal sealed class FadeEffect : IDisposable
         Span<byte> floors = stackalloc byte[256];
         floors.Clear();
         artworkFrame.Clear();
-        bool paintArtwork = opaqueBand.Window.LiveReady(frameTime) && !opaqueBand.Window.FullyOccluded;
+        handedOver.Clear();
+        bool paintArtwork = opaqueBand.Window.LiveReady(frameTime);
         foreach ((Rectangle bounds, Rectangle item) in layout)
         {
             byte opacity = GetCoverOpacity(bounds, item, pointer, radius, duration, frameTime, strength, out bool releasing);
+            HashSet<Rectangle> request;
             if (paintArtwork && UseCachedArtwork(item, opacity))
             {
-                (requests[255] ??= []).Add(item);
+                request = requests[255] ??= [];
+                request.Add(bounds);
+                if (item == focusItem && !strip.IsEmpty)
+                    request.Add(strip);
                 continue;
             }
             if (releasing && displayedTailBands.TryGetValue(bounds, out byte previous))
@@ -476,7 +657,10 @@ internal sealed class FadeEffect : IDisposable
                 opacity = Math.Max(opacity, previous);
                 floors[opacity] = Math.Max(floors[opacity], previous);
             }
-            (requests[opacity] ??= []).Add(bounds);
+            request = requests[opacity] ??= [];
+            request.Add(bounds);
+            if (item == focusItem && !strip.IsEmpty)
+                request.Add(strip);
         }
 
         Span<byte> sorted = stackalloc byte[254];
@@ -573,9 +757,10 @@ internal sealed class FadeEffect : IDisposable
             desired[opaque] = null;
 
         long commitTiming = StartTiming();
+        bool handoverDrawn = DrawHandover();
         if (!ApplyRegions(desired, opacityBySlot, blend && blending))
             return Fail("Cover region or opacity");
-        bool artworkDrawn = DrawArtwork();
+        bool artworkDrawn = DrawArtwork() && handoverDrawn;
         blending = blend;
         RecordTiming("region commit", commitTiming);
 
@@ -977,7 +1162,10 @@ internal sealed class FadeEffect : IDisposable
         ClearBands();
         layout.Clear();
         selected.Clear();
+        native.Clear();
+        strip = focusItem = focusWhole = Rectangle.Empty;
         idle.Reset();
+        selectionIdle.Reset();
         tail.Clear();
         smoothed.Clear();
         lastFadeFrame = 0;
