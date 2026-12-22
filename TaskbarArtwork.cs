@@ -6,7 +6,11 @@ internal static class TaskbarArtwork
 {
     private static int capturing;
 
-    internal static Task<ArtworkTile?> CaptureAsync(nint window, Size size, ArtworkTile? opaqueReference) => Task.Run(() =>
+    // Paint is what Explorer itself contributed to the picture, if that could be
+    // read. Known pictures show nothing but that over the backdrop we already have.
+    internal sealed record Shot(ArtworkTile Tile, int[]? Paint, bool Known);
+
+    internal static Task<Shot?> CaptureAsync(nint window, Size size, ArtworkTile? opaqueReference, TaskbarPaint? paint) => Task.Run(() =>
     {
         // PrintWindow is synchronous. Let the old rendering path continue
         // if Explorer is busy, and never queue a second capture behind it.
@@ -14,18 +18,26 @@ internal static class TaskbarArtwork
             return null;
         try
         {
+            int[]? before = paint?.Copy();
             if (opaqueReference is null)
                 return NativeOpacity(window) == 255 && Capture(window, size) is { } full && NativeOpacity(window) == 255
-                    ? full : null;
+                    ? Finish(full) : null;
 
             // WM_PRINT may provide the underlying artwork while the native
             // window is dimmed. Accept it only if it still looks undimmed.
-            foreach (uint flags in new uint[] { 0, 2 })
+            // The first kind lacks the backdrop, and makes Explorer paint for nothing if we have its paint.
+            foreach (uint flags in before is null ? new uint[] { 0, 2 } : [2])
             {
                 if (Capture(window, size, flags) is { } frame && SameBackground(opaqueReference, frame))
-                    return frame;
+                    return Finish(frame);
             }
             return null;
+
+            Shot Finish(ArtworkTile tile)
+            {
+                int[]? own = before is null ? null : TaskbarPaint.Stable(before, paint!.Copy());
+                return new(tile, own, paint?.Explains(tile.Pixels, own) == true);
+            }
         }
         finally { Volatile.Write(ref capturing, 0); }
     });
@@ -92,13 +104,16 @@ internal static class TaskbarArtwork
         }
     }
 
-    private static bool HasArtwork(int[] pixels)
+    internal static bool HasArtwork(ReadOnlySpan<int> pixels)
     {
-        var colors = new HashSet<int>();
+        Span<int> colors = stackalloc int[32];
+        int count = 0;
         foreach (int pixel in pixels)
         {
-            colors.Add(pixel & 0x00ffffff);
-            if (colors.Count >= 32)
+            if (colors[..count].Contains(pixel & 0x00ffffff))
+                continue;
+            colors[count++] = pixel & 0x00ffffff;
+            if (count == colors.Length)
                 return true;
         }
         return false;
@@ -111,16 +126,21 @@ internal static class TaskbarArtwork
 internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarStrip
 {
     private ArtworkSurface? surface;
-    private Task<ArtworkTile?>? pending;
-    private ArtworkTile? current;
+    private Task<TaskbarArtwork.Shot?>? pending;
+    private Task<(int Left, int Right)>? sampling;
+    private readonly TaskbarPaint? paint = TaskbarPaint.TryCreate(original.Window.Hwnd, original.Dock);
+    private ArtworkTile? current; // its pixels follow the bar in place
     private ArtworkTile? opaqueReference;
     private ArtworkTile? dimmedCandidate;
-    private bool capturingOpaque;
-    private long nextCapture;
+    private (int Left, int Right) undrawn;
+    private bool capturingOpaque, kept;
+    private long nextCapture, nextAdoption, lastChange;
+    private int framesToSample;
     public bool HasArtwork => current is not null;
     internal nint Handle => surface?.Window.Handle ?? 0;
     private int failures;
-    private long retryAt;
+    private long retryAt, refusedAt, orderAt, wantedAt;
+    public string Refusal { get; private set; } = "";
     internal bool Matches(TaskbarSnapshot snapshot) => snapshot.Window == original.Window && snapshot.Dock == original.Dock;
 
     public void Warm(long now, bool nativeIsOpaque, bool refreshWhileDimmed = false)
@@ -130,24 +150,28 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
             surface = ArtworkSurface.TryCreate(original.Dock);
             retryAt = surface is null ? now + 5000 : 0;
         }
+        TakeSample(now);
         if (pending is { IsCompleted: true } read)
         {
             if (read.IsCompletedSuccessfully && read.Result is { } next)
             {
-                bool matchesCurrent = current is not null && current.Pixels.AsSpan().SequenceEqual(next.Pixels);
+                bool matchesReference = opaqueReference is not null && Same(opaqueReference, next.Tile);
                 // A dimmed or retracting native window can return a transient
                 // frame. A single capture must never replace good artwork.
-                if (capturingOpaque || matchesCurrent || dimmedCandidate is { } candidate &&
-                    candidate.Pixels.AsSpan().SequenceEqual(next.Pixels))
+                if (next.Known)
                 {
-                    if (!matchesCurrent)
-                        current = next;
-                    opaqueReference = current; // small accepted changes must not add up
+                    opaqueReference = next.Tile;
+                    dimmedCandidate = null;
+                }
+                else if (capturingOpaque || matchesReference || paint is { Ready: false } && next.Paint is not null || dimmedCandidate is { } candidate && Same(candidate, next.Tile))
+                {
+                    if (!matchesReference || paint?.Ready != true)
+                        Accept(next);
                     dimmedCandidate = null;
                 }
                 else
                 {
-                    dimmedCandidate = next;
+                    dimmedCandidate = next.Tile;
                     nextCapture = now + 300; // confirm it soon
                 }
             }
@@ -160,39 +184,130 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
             _ = read.Exception;
             pending = null;
         }
-        if ((nativeIsOpaque || refreshWhileDimmed && opaqueReference is not null) && pending is null && now >= nextCapture)
+        if ((nativeIsOpaque || refreshWhileDimmed && opaqueReference is not null) && pending is null && sampling is null && now >= nextCapture)
         {
             nextCapture = now + (current is null ? 500 : 5000);
             capturingOpaque = nativeIsOpaque;
-            pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size, nativeIsOpaque ? null : opaqueReference);
+            pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size, nativeIsOpaque ? null : opaqueReference, paint);
         }
     }
 
-    public bool Present(ReadOnlySpan<byte> opacity, long now)
+    private static bool Same(ArtworkTile a, ArtworkTile b) => a.Pixels.AsSpan().SequenceEqual(b.Pixels);
+
+    private void Accept(TaskbarArtwork.Shot shot)
     {
-        if (surface is null || current is null || now < retryAt)
-            return false;
-        bool wasHidden = !Native.IsWindowVisible(surface.Window.Handle);
-        bool drawn = surface.DrawStrip(current, opacity);
-        if (drawn && WindowStack.EnsureCovers(original.Window.Hwnd, surface.Window.Handle, original.Dock))
+        // One failed read is no reason to stop following the bar.
+        bool keep = shot.Paint is null && paint?.Ready == true && !kept;
+        kept = keep;
+        if (keep)
+            return;
+        opaqueReference = shot.Tile; // small accepted changes must not add up
+        paint?.Adopt(shot.Tile.Pixels, shot.Paint);
+        if (current is null)
+            current = shot.Tile with { Pixels = [.. shot.Tile.Pixels] };
+        else
+            shot.Tile.Pixels.CopyTo(current.Pixels, 0);
+        undrawn = (0, original.Dock.Width);
+    }
+
+    // Explorer's own animations take some 100 ms, and must also finish after the pointer left.
+    public void Follow(long now, bool pointerOnBar)
+    {
+        TakeSample(now);
+        // The first picture is usually taken while the bar is hidden, where its paint cannot
+        // be read. Take another as soon as it is docked, without waiting for the pointer to rest.
+        if (paint is { Ready: false } && opaqueReference is not null && now >= nextAdoption &&
+            Native.TryGetWindowBounds(original.Window.Hwnd, out Rectangle bounds) && bounds == original.Dock)
+        {
+            nextAdoption = now + 1000;
+            nextCapture = 0;
+            Warm(now, nativeIsOpaque: false, refreshWhileDimmed: true);
+        }
+        if (--framesToSample > 0 || paint?.Ready != true || pending is not null || sampling is not null)
+            return;
+        // Counted in frames of 8 ms, because the clock is coarser than that.
+        framesToSample = pointerOnBar || now - lastChange < 500 ? 2 : 6;
+        sampling = Task.Run(() => paint.Sample(out int left, out int right) ? (left, right) : (0, 0));
+    }
+
+    private void TakeSample(long now)
+    {
+        if (sampling is not { IsCompleted: true } read)
+            return;
+        sampling = null;
+        _ = read.Exception;
+        if (!read.IsCompletedSuccessfully)
+            return;
+        var (left, right) = read.Result;
+        if (left >= right)
+            return;
+        for (int start = 0; start < current!.Pixels.Length; start += original.Dock.Width)
+            paint!.Picture.AsSpan(start + left, right - left).CopyTo(current.Pixels.AsSpan(start + left));
+        undrawn = undrawn.Left >= undrawn.Right ? (left, right) : (Math.Min(left, undrawn.Left), Math.Max(right, undrawn.Right));
+        lastChange = now;
+    }
+
+    public bool Present(ReadOnlySpan<float> opacity, long now)
+    {
+        // Refusals of an earlier visit say nothing about this one.
+        if (now - wantedAt > 250)
         {
             failures = 0;
+            refusedAt = retryAt = 0;
+        }
+        wantedAt = now;
+        if (surface is null || current is null)
+        {
+            if (failures == 0)
+                Refusal = "no picture yet";
+            return false;
+        }
+        if (now < retryAt)
+            return false;
+        nint strip = surface.Window.Handle;
+        bool wasHidden = !Native.IsWindowVisible(strip);
+        bool drawn = surface.DrawStrip(current, opacity, undrawn.Left, undrawn.Right);
+        if (drawn)
+            undrawn = default;
+        nint obstruction = drawn ? Order(strip, now) : 0;
+        if (drawn && obstruction == 0)
+        {
+            failures = 0;
+            refusedAt = 0;
             // The clock and buttons may have changed since the last visit.
-            if (wasHidden)
+            if (wasHidden && paint?.Ready != true)
                 nextCapture = 0;
             return true;
         }
-        // Explorer re-stacks its popups at any time. Show the native fade for
-        // this frame and try again. Keep the captured artwork.
+        // Explorer re-stacks its popups at any time. Try again on the next
+        // frames, then less often. Keep the captured artwork.
+        Refusal = !drawn ? "not drawn" : obstruction == strip ? "not placed" : $"behind {Native.WindowClass(obstruction)}";
+        if (refusedAt == 0)
+            refusedAt = now;
+        if (now - refusedAt < 100)
+            return false;
         failures++;
         retryAt = now + Math.Min(5000, 50 << Math.Min(failures, 7));
-        Hide();
-        if (!drawn || failures >= 3)
+        if (failures >= 3)
         {
             surface.Dispose();
             surface = null;
         }
         return false;
+    }
+
+    // Prefers the strip directly over the bar. Without that, it asks again only
+    // now and then as long as the strip can still be seen.
+    private nint Order(nint strip, long now)
+    {
+        nint bar = original.Window.Hwnd;
+        if (WindowStack.Covers(bar, strip, original.Dock))
+            return 0;
+        nint obstruction = WindowStack.Obstruction(bar, strip, original.Dock);
+        if (obstruction == 0 && now < orderAt)
+            return 0;
+        orderAt = now + 50;
+        return WindowStack.EnsureCovers(bar, strip, original.Dock) ? 0 : WindowStack.Obstruction(bar, strip, original.Dock);
     }
 
     public void Hide()
@@ -205,5 +320,10 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
     {
         surface?.Dispose();
         surface = null;
+        // A worker may still be reading.
+        if (((Task?)pending ?? sampling) is { } busy)
+            busy.ContinueWith(_ => paint?.Dispose(), TaskScheduler.Default);
+        else
+            paint?.Dispose();
     }
 }

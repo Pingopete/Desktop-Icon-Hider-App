@@ -11,13 +11,13 @@
     <DefineConstants Condition="'$(EnableNativeTaskbarFade)' == 'true'">$(DefineConstants);NATIVE_TASKBAR_FADE</DefineConstants>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.1.1</Version>
+    <Version>1.1.3</Version>
     <AssemblyTitle>Desktop Icon Hider</AssemblyTitle>
     <Product>Desktop Icon Hider</Product>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="assets\DesktopIconHider.ico" LogicalName="DesktopIconHider.ico" />
     <Compile Remove="tests\**\*.cs" />
-    <Compile Remove="NativeTaskbar.cs;TaskbarArtwork.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarInputReader.cs;TaskbarLease.cs;TaskbarLog.cs;TaskbarStack.cs;TaskbarWatchdog.cs;ShellEvents.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
+    <Compile Remove="NativeTaskbar.cs;TaskbarArtwork.cs;TaskbarFadeController.cs;TaskbarGradient.cs;TaskbarInputReader.cs;TaskbarLease.cs;TaskbarLog.cs;TaskbarPaint.cs;TaskbarStack.cs;TaskbarWatchdog.cs;ShellEvents.cs" Condition="'$(EnableNativeTaskbarFade)' != 'true'" />
   </ItemGroup>
 </Project>

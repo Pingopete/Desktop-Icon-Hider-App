@@ -50,6 +50,7 @@ internal static class Program
 internal sealed class HiderContext : ApplicationContext
 {
     private const int ReadInterval = 950;
+    private const int RetryInterval = 120;
     private const int LayoutResync = 15000;
     private const int MaxReadTime = 2500;
     private readonly DesktopLayoutCache layoutCache = new();
@@ -80,7 +81,10 @@ internal sealed class HiderContext : ApplicationContext
     private uint requestedArtworkDpi;
     private uint cachedArtworkDpi;
     private DesktopArtwork? cachedArtwork;
-    private bool retrying;
+    private long hiddenSince, failedSince, stoppedSince; // the icon list, reads of it, and the live wallpaper
+    private string? lastProblem;
+    private long lastProblemAt;
+    private long clearedAt = long.MinValue / 2;
     private long readStartedAt;
     private long nextRead;
     private int readGeneration;
@@ -91,16 +95,20 @@ internal sealed class HiderContext : ApplicationContext
     private bool covered;
     private readonly DesktopCoverage coverage = new(includeMaximized: true);
     private readonly TextWriter? iconTrace;
+    private readonly Func<Rectangle, bool, DesktopItems?, DesktopItems> readDesktop;
     private string? lastIconTrace;
 
     internal HiderContext(string? settingsFile = null, bool registerHotkey = true, bool fadeTaskbarOnStartup = false,
-        TextWriter? iconTrace = null
+        TextWriter? iconTrace = null, Func<Rectangle, bool, DesktopItems?, DesktopItems>? readDesktop = null
 #if NATIVE_TASKBAR_FADE
         , TaskbarFadeController? taskbarController = null
 #endif
         )
     {
         this.iconTrace = iconTrace;
+        this.readDesktop = readDesktop ?? DesktopItems.ReadPrimary;
+        effect.Report = LogIcons;
+        _ = Task.Run(HdrBlend.Prepare);
         settingsPath = settingsFile ?? FadeSettings.DefaultPath;
         Size initialDisplay = Screen.PrimaryScreen?.Bounds.Size ?? new Size(1920, 1080);
         uint dpi = Native.GetDpiForSystem();
@@ -157,7 +165,7 @@ internal sealed class HiderContext : ApplicationContext
     {
         paused = !paused;
         pause.Text = paused ? "Resume fading" : "Show all icons";
-        ClearSnapshot();
+        ClearSnapshot(paused ? "paused" : "resumed");
         desktopDrag.Reset();
         nextRead = 0;
         ShowStatus(paused ? "Showing all icons" : "Looking for desktop icons", immediate: true);
@@ -245,7 +253,7 @@ internal sealed class HiderContext : ApplicationContext
         Screen? screen = Screen.PrimaryScreen;
         if (screen is null)
         {
-            ClearSnapshot();
+            ClearSnapshot("no primary display");
             ShowStatus("Primary display unavailable");
             return;
         }
@@ -270,7 +278,7 @@ internal sealed class HiderContext : ApplicationContext
                 generation++;
                 nextRead = 0;
                 if (!effect.MaskAll())
-                    ClearSnapshot();
+                    ClearSnapshot("could not mask a covered desktop");
             }
             covered = true;
             timer.Interval = 30;
@@ -279,21 +287,35 @@ internal sealed class HiderContext : ApplicationContext
                 return;
         }
 
-        if (snapshot is { } current &&
-            (current.Monitor != monitor || snapshotDpi != dpi || !Native.IsWindowVisible(current.List) ||
-                (current.Live is not null && !current.Live.StillAvailable())))
+        if (snapshot is { } current)
         {
-            ClearSnapshot();
-            nextRead = 0;
+            string? changed = current.Monitor != monitor || snapshotDpi != dpi ? "display changed" :
+                !Native.IsWindow(current.List) ? "Explorer window closed" : null;
+            if (Native.IsWindowVisible(current.List))
+                hiddenSince = 0;
+            else if (!Tolerate(ref hiddenSince, "icon list hidden", now))
+                changed ??= "icon list hidden";
+            // The covers for a live wallpaper copy the screen, so they stay right while
+            // Wallpaper Engine changes its window. The next reads find the new one.
+            if (hiddenSince != 0 || current.Live?.StillAvailable() == false)
+                nextRead = Math.Min(nextRead, now + (hiddenSince == 0 && current.Live!.HostAvailable() ? ReadInterval : RetryInterval));
+            if (changed is not null)
+            {
+                ClearSnapshot(changed);
+                nextRead = 0;
+            }
         }
 
         if (desktopReturned)
         {
             covered = false;
             nextRead = 0;
+            // Nothing was tried in the meantime, so an old failure does not count.
+            hiddenSince = failedSince = stoppedSince = 0;
         }
 
-        if (snapshot is not null && scope != lastScope)
+        // Behind an app the new scope is not applied yet, and the icons are read again afterwards.
+        if (snapshot is not null && scope != lastScope && !desktopCovered)
             layoutCache.Invalidate(now);
 
         bool updated = false;
@@ -305,18 +327,21 @@ internal sealed class HiderContext : ApplicationContext
             {
                 if (read.Result.Unavailable is { } reason)
                 {
-                    if (snapshot is not null && (!retrying || layoutCache.Editing) && reason == DesktopItems.DetailsUnavailable)
-                    {
-                        retrying = true;
-                        nextRead = now + 120;
-                    }
+                    if (Tolerate(ref failedSince, reason, now) || snapshot is not null && layoutCache.Editing && reason == DesktopItems.DetailsUnavailable)
+                        nextRead = now + RetryInterval;
                     else
                     {
                         TraceIcons($"snapshot unavailable: {reason}");
-                        ClearSnapshot();
+                        ClearSnapshot(reason);
                         if (!desktopCovered)
                             ShowStatus(reason, immediate: read.Result.WallpaperBlocked);
                     }
+                }
+                else if (read.Result.Live is null && snapshot?.Live is not null &&
+                    Tolerate(ref stoppedSince, "live wallpaper not found", now))
+                {
+                    failedSince = 0;
+                    nextRead = now + RetryInterval;
                 }
                 else if (Native.IsWindowVisible(read.Result.List))
                 {
@@ -324,7 +349,7 @@ internal sealed class HiderContext : ApplicationContext
                     if (readStartedAt > settleFrom)
                         settling.Clear();
                     snapshotDpi = dpi;
-                    retrying = false;
+                    failedSince = stoppedSince = 0;
                     layoutCache.Bind(snapshot.List, snapshot.Selected);
                     nextRead = now + (layoutCache.Watching && snapshot.Live is not null ? LayoutResync : ReadInterval);
                     updated = true;
@@ -332,9 +357,14 @@ internal sealed class HiderContext : ApplicationContext
             }
             else if (read.IsFaulted && relevant)
             {
-                ClearSnapshot();
-                if (!desktopCovered)
-                    ShowStatus(DesktopItems.DetailsUnavailable);
+                if (Tolerate(ref failedSince, "icon read failed", now))
+                    nextRead = now + RetryInterval;
+                else
+                {
+                    ClearSnapshot("icon read failed");
+                    if (!desktopCovered)
+                        ShowStatus(DesktopItems.DetailsUnavailable);
+                }
             }
             _ = read.Exception;
         }
@@ -348,7 +378,7 @@ internal sealed class HiderContext : ApplicationContext
             nextRead = now + ReadInterval;
             bool includeNames = preferences.CacheIconArtwork;
             DesktopItems? previous = snapshot;
-            pending = Task.Run(() => DesktopItems.ReadPrimary(monitor, includeNames, previous));
+            pending = Task.Run(() => readDesktop(monitor, includeNames, previous));
         }
 
         if (snapshot is null)
@@ -370,7 +400,7 @@ internal sealed class HiderContext : ApplicationContext
             if (!effect.Update(snapshot, scope, scale))
             {
                 TraceIcons($"layout update failed: {effect.Failure}");
-                ClearSnapshot();
+                ClearSnapshot($"layout update failed: {effect.Failure}");
                 nextRead = now + ReadInterval;
                 ShowStatus("Desktop wallpaper cover unavailable");
                 return;
@@ -418,7 +448,7 @@ internal sealed class HiderContext : ApplicationContext
                 preferences.TailMilliseconds, ReadPointer, preferences.IdleFadeMilliseconds, preferences.SmoothingMilliseconds))
         {
             TraceIcons($"icon frame failed: {effect.Failure}");
-            ClearSnapshot();
+            ClearSnapshot($"icon frame failed: {effect.Failure}");
             ShowStatus("Unable to place covers safely");
             return;
         }
@@ -509,11 +539,40 @@ internal sealed class HiderContext : ApplicationContext
     private Rectangle lastScope;
     private double lastScale;
 
-    private void ClearSnapshot()
+    // The covers stay while Explorer rearranges itself. Clearing them bares every
+    // icon until the next read, so only a lasting problem may do that.
+    private bool Tolerate(ref long since, string problem, long now)
     {
-        nextRead = Math.Min(nextRead, Environment.TickCount64 + ReadInterval);
+        if (snapshot is null)
+            return false;
+        if (since == 0)
+        {
+            since = now;
+            // Some failures come back at every read.
+            if (problem != lastProblem || now - lastProblemAt > 60000)
+                LogIcons($"covers kept despite: {problem}");
+            lastProblem = problem;
+            lastProblemAt = now;
+        }
+        return now - since < FadeEffect.Patience;
+    }
+
+    private static void LogIcons(string text)
+    {
+#if NATIVE_TASKBAR_FADE
+        TaskbarLog.Write($"icons: {text}");
+#endif
+    }
+
+    private void ClearSnapshot(string reason)
+    {
+        long now = Environment.TickCount64;
+        if (snapshot is not null)
+            LogIcons($"covers dropped: {reason}");
+        nextRead = Math.Min(nextRead, now + (now - clearedAt > 5000 ? RetryInterval : ReadInterval));
+        clearedAt = now;
         generation++;
-        retrying = false;
+        hiddenSince = failedSince = stoppedSince = 0;
         layoutCache.Dispose();
         snapshot = null;
         settling.Clear();

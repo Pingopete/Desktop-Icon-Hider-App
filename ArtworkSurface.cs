@@ -10,13 +10,18 @@ internal sealed unsafe class ArtworkSurface : IDisposable
     private readonly Dictionary<Rectangle, Frame> shown = [];
     private readonly Rectangle bounds;
     private ArtworkTile? stripTile;
-    private byte[] stripOpacity = [];
+    private float[] stripOpacity = [];
+    private readonly uint[] stripScale;
+    private readonly float[] stripFade;
+    private bool hdr;
     private nint dc, bitmap, originalBitmap, pixels;
     internal IconCover Window { get; }
 
     private ArtworkSurface(Rectangle bounds)
     {
         this.bounds = bounds;
+        stripScale = new uint[bounds.Width];
+        stripFade = new float[bounds.Width];
         Window = new IconCover(bounds, Color.Empty);
     }
 
@@ -49,12 +54,20 @@ internal sealed unsafe class ArtworkSurface : IDisposable
 
     internal IReadOnlyDictionary<Rectangle, Frame> Shown => shown;
 
+    // The same opacity needs other pixels once HDR is turned on or off.
+    private bool BlendChanged()
+    {
+        bool before = hdr;
+        return (hdr = HdrBlend.Active) != before;
+    }
+
     internal bool Draw(IReadOnlyDictionary<Rectangle, Frame> next)
     {
+        bool changed = BlendChanged();
         Rectangle dirty = Rectangle.Empty;
         void Include(Rectangle area) => dirty = dirty.IsEmpty ? area : Rectangle.Union(dirty, area);
         foreach (var (area, prior) in shown)
-            if (!next.TryGetValue(area, out Frame frame) || frame != prior)
+            if (changed || !next.TryGetValue(area, out Frame frame) || frame != prior)
                 Include(area);
         foreach (var (area, frame) in next)
             if (!shown.TryGetValue(area, out Frame prior) || frame != prior)
@@ -80,13 +93,17 @@ internal sealed unsafe class ArtworkSurface : IDisposable
                 int to = y * bounds.Width + intersection.X;
                 Span<int> row = buffer.Slice(to, intersection.Width);
                 ReadOnlySpan<int> art = frame.Tile.Pixels.AsSpan(from, intersection.Width);
+                float fade = hdr ? HdrBlend.Fade(frame.Opacity) : 0;
                 ReadOnlySpan<int> plate = frame.Plate is null ? default : frame.Plate.Pixels.AsSpan(from, intersection.Width);
                 for (int x = 0; x < row.Length; x++)
                 {
                     // Blend first and scale the result, so the plate fades with its icon.
                     int pixel = plate.IsEmpty ? art[x] : ArtworkBitmap.Over(art[x], plate[x]);
+                    if (pixel == 0)
+                        continue; // already clear, or the title of the icon above
                     if (frame.Opacity != 255)
-                        pixel = ArtworkBitmap.ScalePixel(pixel, frame.Opacity);
+                        pixel = hdr ? ArtworkBitmap.ScalePixel(pixel, HdrBlend.Scale(pixel, fade),
+                            ArtworkBitmap.Dither(intersection.X + x, y)) : ArtworkBitmap.ScalePixel(pixel, frame.Opacity);
                     // An unfolded title can reach into the icon below.
                     row[x] = row[x] == 0 ? pixel : ArtworkBitmap.Over(pixel, row[x]);
                 }
@@ -100,40 +117,67 @@ internal sealed unsafe class ArtworkSurface : IDisposable
         return true;
     }
 
-    internal bool DrawStrip(ArtworkTile tile, ReadOnlySpan<byte> opacity)
+    // A dark bar has about 30 levels to fade through. Plain rounding makes them
+    // bands of 13 to 46 columns, and in HDR each edge was measured as a jump of
+    // up to 4 levels. Dithered, the average of any few pixels follows the curve.
+    // The given columns of the tile changed since it was last drawn.
+    internal bool DrawStrip(ArtworkTile tile, ReadOnlySpan<float> opacity, int changedLeft = 0, int changedRight = 0)
     {
         if (tile.Size != bounds.Size || (opacity.Length != 1 && opacity.Length != bounds.Width))
             return false;
         int left = 0, right = bounds.Width;
-        if (ReferenceEquals(tile, stripTile) && stripOpacity.Length == opacity.Length)
+        if (!BlendChanged() && ReferenceEquals(tile, stripTile) && stripOpacity.Length == opacity.Length)
         {
+            bool changed = changedLeft < changedRight;
             if (opacity.SequenceEqual(stripOpacity))
-                return true;
-            if (opacity.Length > 1)
+            {
+                if (!changed)
+                    return true;
+                (left, right) = (changedLeft, changedRight);
+            }
+            else if (opacity.Length > 1)
             {
                 while (opacity[left] == stripOpacity[left])
                     left++;
                 while (opacity[right - 1] == stripOpacity[right - 1])
                     right--;
+                if (changed)
+                    (left, right) = (Math.Min(left, changedLeft), Math.Max(right, changedRight));
             }
+        }
+        bool whole = opacity.Length == 1;
+        for (int x = left; x < right; x++)
+        {
+            stripScale[x] = (uint)Math.Round(opacity[whole ? 0 : x] * (16777216 / 255.0));
+            stripFade[x] = HdrBlend.Fade(opacity[whole ? 0 : x]);
         }
         var buffer = new Span<int>((void*)pixels, tile.Pixels.Length);
         for (int y = 0; y < bounds.Height; y++)
         {
-            int start = y * bounds.Width;
-            if (opacity.Length == 1 && opacity[0] == 255)
-                tile.Pixels.AsSpan(start, bounds.Width).CopyTo(buffer.Slice(start, bounds.Width));
-            else
-                for (int x = left; x < right; x++)
-                    buffer[start + x] = ArtworkBitmap.ScalePixel(tile.Pixels[start + x], opacity.Length == 1 ? opacity[0] : opacity[x]);
+            int start = y * bounds.Width, last = 0, shade = 0;
+            for (int x = left; x < right; x++)
+            {
+                int pixel = tile.Pixels[start + x];
+                uint scale = stripScale[x];
+                if (hdr && scale is not (0 or 1 << 24))
+                {
+                    if (pixel != last) // most of a bar is one color
+                        shade = HdrBlend.Shade(last = pixel, 255);
+                    scale = HdrBlend.Scale(255, shade, stripFade[x]);
+                }
+                buffer[start + x] = ArtworkBitmap.ScalePixel(pixel, scale, whole && !hdr ? 1u << 23 : ArtworkBitmap.Dither(x, y));
+            }
         }
         // One complete strip per compositor update. In particular, submit
         // both the cleared trailing edge and the new leading edge together.
         if (!Present())
+        {
+            stripTile = null;
             return false;
+        }
         stripTile = tile;
         if (stripOpacity.Length != opacity.Length)
-            stripOpacity = new byte[opacity.Length];
+            stripOpacity = new float[opacity.Length];
         opacity.CopyTo(stripOpacity);
         return true;
     }

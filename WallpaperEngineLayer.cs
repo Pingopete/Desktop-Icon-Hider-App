@@ -9,6 +9,11 @@ internal sealed record WallpaperEngineLayer(nint Source, nint Renderer, uint Ren
         Native.IsWindowVisible(Source) && Native.IsWindowVisible(Renderer) &&
         Native.WindowProcess(Renderer) == RendererProcess;
 
+    // Wallpaper Engine closes its renderer while the PC is idle. Explorer's window under
+    // the icons then keeps showing a picture that Windows does not report. The covers copy
+    // the screen, so that window is all they need.
+    internal bool HostAvailable() => Source != Renderer && Native.IsWindowVisible(Source);
+
     internal static HashSet<uint> RunningRenderers()
     {
         var ids = new HashSet<uint>();
@@ -42,9 +47,7 @@ internal sealed record WallpaperEngineLayer(nint Source, nint Renderer, uint Ren
             return null;
 
         uint explorer = Native.WindowProcess(iconHost);
-        var visited = new HashSet<nint>();
-        for (nint source = Native.GetWindow(iconHost, Native.GwNext); source != 0 && visited.Add(source);
-             source = Native.GetWindow(source, Native.GwNext))
+        foreach (nint source in WindowStack.Snapshot().SkipWhile(window => window != iconHost).Skip(1))
         {
             if (!Native.IsWindowVisible(source))
                 continue;
@@ -73,6 +76,17 @@ internal sealed record WallpaperEngineLayer(nint Source, nint Renderer, uint Ren
             details?.AppendLine($"{windowClass} {bounds}: {Native.WindowClass(renderer)} renderer associated with Wallpaper Engine");
             return new(source, renderer, Native.WindowProcess(renderer), bounds);
         }
+        return null;
+    }
+
+    // Explorer's window for a live wallpaper, while Wallpaper Engine has none of its own in it.
+    internal static WallpaperEngineLayer? FindHost(nint iconHost, Rectangle monitor)
+    {
+        uint explorer = Native.WindowProcess(iconHost);
+        foreach (nint source in WindowStack.Snapshot().SkipWhile(window => window != iconHost).Skip(1))
+            if (Native.IsWindowVisible(source) && Native.WindowProcess(source) == explorer && Native.WindowClass(source) == "WorkerW" &&
+                Native.TryGetWindowBounds(source, out Rectangle bounds) && bounds.Contains(monitor))
+                return new(source, 0, 0, bounds);
         return null;
     }
 

@@ -111,7 +111,9 @@ internal static partial class Integration
                 var desired = Blend(bar.BackColor, background.BackColor, map.Covers[worstX - strip.Left]);
                 report.AppendLine($"Worst pixel at {worstX}, colors {line.GetPixel(worstX - strip.Left, 0)} vs {desired}, active layers {string.Join(",", layers)}.");
             }
-            Check(maxError <= 6 && shades.Count >= 100 && step <= 6, "Gradient failed the color check.");
+            // A pointer well above the bar reveals only part of the range. Every level it has must appear.
+            int levels = Math.Min(100, map.Covers.ToArray().Distinct().Count());
+            Check(maxError <= 6 && shades.Count >= levels && step <= 6, "Gradient failed the color check.");
         }
         Check(effect.Update(null) && ReadOwnCovers(strip).Count == 0, "Gradient left a cover visible after hiding.");
         report.AppendLine("PASS: center, both edges and hide, " +

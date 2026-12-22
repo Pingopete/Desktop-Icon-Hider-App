@@ -38,6 +38,9 @@ internal sealed class FadeEffect : IDisposable
     private byte lastStrength;
     private readonly Dictionary<Rectangle, byte> displayedTailBands = [];
     private readonly BandWindow?[] bands = new BandWindow?[FadeBands.Opaque + 1];
+    // Masks from before a rebuild. They stay up until the new ones can take over.
+    private readonly List<IconCover> retired = [];
+    private long retiredUntil;
     private readonly HashSet<nint> handles = [];
     private readonly List<IconCover> stack = [];
     private readonly List<(nint Window, Rectangle Frame, bool Opaque)> occluders = [];
@@ -54,8 +57,10 @@ internal sealed class FadeEffect : IDisposable
     private bool placementChecked;
     private bool layoutChanged;
     private long filterRefreshAt;
-    private long filterFailedAt;
     private long filterRetryAt;
+    private long failingSince, failedAt;
+    private long arrangedAt, reportedAt;
+    private int unreported;
     private long repaintAt;
     private nint lastAnchor;
     private long nextWarmup;
@@ -85,6 +90,15 @@ internal sealed class FadeEffect : IDisposable
     internal Func<IconCover, nint[], bool>? ApplyFilter { get; set; }
     internal bool RetryingWallpaperFilter => filterRetryAt != 0;
 
+    // For the log: only trouble with the covers and changes to them.
+    internal Action<string>? Report { get; set; }
+
+    // Explorer reorders its windows around ours all the time, and popups close
+    // while we look at them. Dropping the covers bares every icon until new ones
+    // are ready, so only a failure that lasts may do that.
+    internal const int Patience = 1000;
+    private const int AppPatience = 100;
+
     private long StartTiming() => Timing is null ? 0 : Stopwatch.GetTimestamp();
     private void RecordTiming(string phase, long start)
     {
@@ -100,8 +114,21 @@ internal sealed class FadeEffect : IDisposable
 
     internal bool Update(DesktopItems items, Rectangle scope, double scale)
     {
-        if (desktop != items.Desktop || background != items.Background || live != items.Live || picture != items.Picture)
-            Dispose();
+        bool renewed = desktop != items.Desktop || background != items.Background || live is null != items.Live is null || picture != items.Picture;
+        if (renewed)
+        {
+            List<IconCover> masks = Retire();
+            Reset();
+            Hold(masks);
+        }
+        else if (live != items.Live)
+        {
+            // The bands copy what is on the screen, whichever window draws it.
+            filterRefreshAt = repaintAt = 0;
+            foreach (BandWindow band in bands.OfType<BandWindow>())
+                band.LastRepaint = 0;
+            Report?.Invoke("live wallpaper window changed");
+        }
 
         desktop = items.Desktop;
         monitor = items.Monitor;
@@ -142,12 +169,16 @@ internal sealed class FadeEffect : IDisposable
         }
         layout = next;
         layoutChanged = true;
+        if (renewed)
+            Report?.Invoke($"new covers for {layout.Count} icons, {(live is null ? "Windows" : "live")} wallpaper{(retired.Count != 0 ? ", old ones kept until ready" : "")}");
         if (live is not null)
         {
             Rectangle bounds = SurfaceBounds(scope);
             if (bandBounds != bounds)
             {
+                List<IconCover> masks = Retire();
                 ClearBands();
+                Hold(masks);
                 bandBounds = bounds;
             }
             artworkArea = bounds;
@@ -182,6 +213,35 @@ internal sealed class FadeEffect : IDisposable
     {
         overDesktop = false;
         Failure = null;
+        // Without its window the desktop is gone, and the icons with it.
+        if (layout.Count != 0 && !Native.IsWindow(desktop))
+            return Fail("Explorer window closed");
+        bool applied = ApplyFrame(scope, pointer, out overDesktop, radius, tailMilliseconds, latest, idleFadeMilliseconds, smoothingMilliseconds);
+        long now = Environment.TickCount64;
+        if (retired.Count != 0 && now >= retiredUntil)
+            DropRetired();
+        if (applied)
+        {
+            if (failingSince != 0 && now - failingSince >= 100)
+                Report?.Invoke($"covers recovered after {now - failingSince} ms");
+            failingSince = 0;
+            return true;
+        }
+        layoutChanged = true;
+        // A gap means that no frames were tried, e.g. behind a full-screen app.
+        if (failingSince == 0 || now - failedAt > 250)
+        {
+            failingSince = now;
+            ReportOften($"covers kept despite: {Failure}");
+        }
+        failedAt = now;
+        return now - failingSince < Patience;
+    }
+
+    private bool ApplyFrame(Rectangle scope, Point? pointer, out bool overDesktop, FadeRadius radius,
+        int tailMilliseconds, Func<Point?>? latest, int idleFadeMilliseconds, int smoothingMilliseconds)
+    {
+        overDesktop = false;
         if (tailMilliseconds == 0 && (tail.HasHistory || (idleFadeMilliseconds == 0 && displayedTailBands.Count != 0)))
         {
             tail.Clear();
@@ -189,9 +249,19 @@ internal sealed class FadeEffect : IDisposable
             layoutChanged = true;
         }
         if (layout.Count == 0)
+        {
+            // Nothing would repaint the wallpaper copies where the last icons were.
+            foreach (BandWindow band in bands.OfType<BandWindow>())
+            {
+                if (!band.Window.SetOpacity(0))
+                    return Fail("Cover region or opacity");
+                band.Region.Clear();
+                band.Activated = false;
+            }
             return true;
-        if (!Native.IsWindowVisible(desktop) || (live is not null && !live.StillAvailable()))
-            return Fail("Explorer or Wallpaper Engine window changed");
+        }
+        if (!Native.IsWindowVisible(desktop))
+            return Fail("Explorer window hidden");
 
         long sampleTiming = StartTiming();
         Point? exposed = pointer is Point point && AllowsFadePointer(scope, point) ? point : null;
@@ -206,7 +276,7 @@ internal sealed class FadeEffect : IDisposable
                 now, latest, blocked, out overDesktop);
 
         if (!Arrange(covers.Values))
-            return false;
+            return Fail("Cover z-order");
         SampleHover(scope, exposed);
         byte strength = idle.Sample(exposed, idleFadeMilliseconds, now);
         int duration = blocked ? 0 : tailMilliseconds;
@@ -231,8 +301,14 @@ internal sealed class FadeEffect : IDisposable
         bool drawn = DrawHandover();
         foreach (var (bounds, opacity) in opacities)
             if (!covers[bounds].SetOpacity(opacity))
-                return false;
+                return Fail("Cover opacity");
         layoutChanged = !(DrawArtwork() && drawn);
+        if (retired.Count != 0)
+        {
+            foreach (IconCover cover in covers.Values)
+                cover.PaintNow();
+            DropRetired();
+        }
         return true;
     }
 
@@ -538,12 +614,9 @@ internal sealed class FadeEffect : IDisposable
         int smoothing, long frameTime, Func<Point?>? latest, bool blocked, out bool overDesktop)
     {
         overDesktop = pointer.HasValue;
-        if (magnifier is null)
-        {
-            magnifier = new Magnifier();
-            if (!magnifier.Initialize())
-                return Fail("Magnification initialization");
-        }
+        magnifier ??= new Magnifier();
+        if (!magnifier.Initialize())
+            return Fail("Magnification initialization");
 
         if (!EnsureBand(FadeBands.Opaque))
             return Fail("Opaque band creation");
@@ -589,23 +662,19 @@ internal sealed class FadeEffect : IDisposable
         long now = Environment.TickCount64;
         long filterTiming = StartTiming();
         if (RetryingWallpaperFilter && now < filterRetryAt)
-            return true;
+            return Fail("Magnification exclusion filter");
         if (RetryingWallpaperFilter || membershipChanged || now >= filterRefreshAt || OcclusionChanged())
         {
             if (!UpdateFilters())
             {
                 // A popup can disappear while Windows is installing the list.
                 // Keep the committed masks and wallpaper frames until a retry
-                // succeeds. Dropping the covers exposes every icon at once.
-                if (filterFailedAt == 0)
-                    filterFailedAt = now;
-                if (now - filterFailedAt >= 1000)
-                    return Fail("Magnification exclusion filter");
+                // succeeds.
                 filterRetryAt = now + 25;
-                return true;
+                return Fail("Magnification exclusion filter");
             }
             filterRefreshAt = now + 125;
-            filterFailedAt = filterRetryAt = 0;
+            filterRetryAt = 0;
         }
         RecordTiming("window filters", filterTiming);
 
@@ -761,6 +830,8 @@ internal sealed class FadeEffect : IDisposable
         if (!ApplyRegions(desired, opacityBySlot, blend && blending))
             return Fail("Cover region or opacity");
         bool artworkDrawn = DrawArtwork() && handoverDrawn;
+        if (retired.Count != 0 && opaqueBand.Window.LiveReady(frameTime))
+            retiredUntil = Math.Min(retiredUntil, frameTime + 30);
         blending = blend;
         RecordTiming("region commit", commitTiming);
 
@@ -965,21 +1036,41 @@ internal sealed class FadeEffect : IDisposable
     {
         stack.Clear();
         stack.AddRange(windows);
+        stack.AddRange(retired);
         if (artworkSurface is not null)
             stack.Add(artworkSurface.Window);
         handles.Clear();
         foreach (IconCover window in stack)
             handles.Add(window.Handle);
 
-        bool desktopOnTop = IsTopmost(desktop);
-        bool arranged = DirectlyAboveDesktop(desktopOnTop, out nint anchor);
-        if (anchor != lastAnchor)
+        long started = Environment.TickCount64;
+        for (int pass = 0; ; pass++)
         {
-            lastAnchor = anchor;
+            bool desktopOnTop = IsTopmost(desktop);
+            bool arranged = DirectlyAboveDesktop(desktopOnTop, out nint anchor);
+            if (anchor != lastAnchor)
+            {
+                lastAnchor = anchor;
+                filterRefreshAt = 0;
+            }
+            if (arranged)
+            {
+                if (pass > 1)
+                    ReportOften($"covers placed in {pass} passes");
+                break;
+            }
+            if (pass == 0 && placementChecked && Behind(stack[0].Handle))
+                ReportOften($"desktop was in front of the covers, last checked {started - arrangedAt} ms ago");
             filterRefreshAt = 0;
-        }
-        if (!arranged)
-        {
+            // Explorer can move the desktop again, or the anchor can close, before
+            // the last cover is in place.
+            if (pass == 4)
+            {
+                if (failingSince != 0 && started - failingSince >= AppPatience && OverApp())
+                    foreach (IconCover window in stack)
+                        window.PlaceAfter(1); // HWND_BOTTOM
+                return false;
+            }
             // Follow Explorer's z-order group while leaving every app above
             // Explorer above the covers as well.
             if (anchor == 0 || IsTopmost(anchor) != desktopOnTop)
@@ -988,14 +1079,45 @@ internal sealed class FadeEffect : IDisposable
             {
                 nint after = anchor == 0 && IsTopmost(window.Handle) ? -2 : anchor; // HWND_NOTOPMOST
                 if (!window.PlaceAfter(after))
-                    return false;
+                    break;
             }
-            if (!DirectlyAboveDesktop(desktopOnTop, out _))
-                return false;
-            filterRefreshAt = 0;
         }
+        arrangedAt = started;
         placementChecked = true;
         return true;
+    }
+
+    private bool Behind(nint cover) => Native.IsWindowVisible(cover) && WindowStack.IsAbove(desktop, cover);
+
+    // Whether a cover is in front of another program's window.
+    private bool OverApp()
+    {
+        bool above = false;
+        foreach (nint window in WindowStack.Snapshot())
+        {
+            if (window == desktop)
+                return false;
+            if (handles.Contains(window))
+                above = true;
+            else if (above && Native.TryGetVisibleFrame(window, out Rectangle frame) && frame.IntersectsWith(monitor) &&
+                !ShellCoverage.IsShellFrame(window))
+                return true;
+        }
+        return false;
+    }
+
+    // A click on the desktop can cause these every time.
+    private void ReportOften(string text)
+    {
+        long now = Environment.TickCount64;
+        if (now - reportedAt < 2000)
+        {
+            unreported++;
+            return;
+        }
+        Report?.Invoke(unreported == 0 ? text : $"{text}, {unreported} more since the last line");
+        reportedAt = now;
+        unreported = 0;
     }
 
     private bool OcclusionChanged()
@@ -1028,10 +1150,8 @@ internal sealed class FadeEffect : IDisposable
         bool sourceChanged = !previous.SetEquals(occluders.Select(entry => entry.Window));
         nint[] excluded = [desktop, .. handles.Order(), .. occluders.Select(entry => entry.Window).Order()];
         bool fullyOccluded = occluders.Any(entry => entry.Opaque && entry.Frame.Contains(bandBounds));
-        foreach (IconCover cover in stack)
+        foreach (IconCover cover in bands.OfType<BandWindow>().Select(band => band.Window))
         {
-            if (cover == artworkSurface?.Window)
-                continue;
             cover.FullyOccluded = fullyOccluded;
             if (!SetFilter(cover, excluded))
             {
@@ -1129,13 +1249,51 @@ internal sealed class FadeEffect : IDisposable
         return count == handles.Count && (artworkSurface is null || highestCover == artworkSurface.Window.Handle);
     }
 
+    // Takes the windows that mask icons now out of the effect, without closing them.
+    private List<IconCover> Retire()
+    {
+        List<IconCover> masks = [.. retired, .. covers.Values];
+        retired.Clear();
+        covers.Clear();
+        for (int index = 1; index < bands.Length; index++)
+        {
+            if (bands[index] is not { Region.Count: > 0 } band)
+                continue;
+            masks.Add(band.Window);
+            bands[index] = null;
+        }
+        return masks;
+    }
+
+    private void Hold(List<IconCover> masks)
+    {
+        retired.AddRange(masks);
+        retiredUntil = Environment.TickCount64 + 500;
+        if (retired.Count == 0)
+            CloseMagnifier();
+    }
+
+    private void DropRetired()
+    {
+        foreach (IconCover cover in retired)
+            cover.Dispose();
+        retired.Clear();
+        placementChecked = false;
+        if (live is null)
+            CloseMagnifier();
+    }
+
+    private void CloseMagnifier()
+    {
+        magnifier?.Dispose();
+        magnifier = null;
+    }
+
     private void ClearBands()
     {
         foreach (BandWindow band in bands.OfType<BandWindow>())
             band.Window.Dispose();
         Array.Clear(bands);
-        magnifier?.Dispose();
-        magnifier = null;
         bandBounds = Rectangle.Empty;
         ResetPlacement();
     }
@@ -1144,7 +1302,7 @@ internal sealed class FadeEffect : IDisposable
     {
         placementChecked = false;
         filterRefreshAt = 0;
-        filterFailedAt = filterRetryAt = 0;
+        filterRetryAt = 0;
         repaintAt = 0;
         lastAnchor = 0;
         partialDemand = 0;
@@ -1154,6 +1312,14 @@ internal sealed class FadeEffect : IDisposable
     }
 
     public void Dispose()
+    {
+        Reset();
+        DropRetired();
+        CloseMagnifier();
+        failingSince = 0;
+    }
+
+    private void Reset()
     {
         RemoveArtwork();
         foreach (IconCover cover in covers.Values)

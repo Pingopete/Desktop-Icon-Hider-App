@@ -1,6 +1,6 @@
 namespace DesktopIconHider;
 
-// FocusedIdle is the time since any input while the bar only has keyboard focus.
+// FocusedIdle is the time since the last click or key while the bar is in use, and null otherwise.
 internal readonly record struct TaskbarInput(Point? Pointer, bool Hold, bool Fullscreen, bool OverApp = false,
     long? FocusedIdle = null);
 
@@ -12,6 +12,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
 {
     private enum State { Off, Waiting, Leased }
     private static readonly int[] Backoff = [300, 600, 1200, 2500, 5000];
+    private const int StripGrace = 100, NativeRamp = 150;
 
     private readonly TaskbarFadeMap map = new();
     private FadePreferences preferences = new(1);
@@ -44,6 +45,8 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private long lookChangedAt;
     private long lastPointerMotion;
     private Point? lastPointer;
+    private long usedAt;
+    private long refusedAt;
     private string traced = "";
     private long badSince;
     private bool badReported;
@@ -214,7 +217,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         leasedAt = now;
         nextLayout = now + 2000;
         styleRetry = alphaRetry = dockRetry = raiseRetry = default;
-        badSince = 0;
+        badSince = refusedAt = 0;
         badReported = false;
         TaskbarLog.Write($"leased {next.Window.Handle:X} pid {next.Window.ProcessId} dock {next.Dock} autohide {next.AppBarState} " +
             string.Join(' ', next.Displays.Select(d => $"display {d.Handle:X} {d.Bounds}")));
@@ -312,15 +315,37 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         // 3. The bar is only made transparent while its artwork is confirmed over it.
         bool refresh = target != 0 && now - lastPointerMotion >= 250;
         WarmStrip(original, now, alpha == 255 && refresh, refresh);
+        if (target != 0)
+            strip?.Follow(now, now - lastPointerMotion < 500 && input.Pointer is { } pointer && original.Dock.Contains(pointer));
         timer!.Interval = target == 0 ? 16 : 8;
-        bool artwork = target != 0 && local && placed && strip?.Present(map.Brightness, now) == true;
-        if (!artwork)
-            strip?.Hide();
+        bool wanted = target != 0 && local;
+        bool artwork = wanted && placed && strip?.Present(map.Levels, now) == true;
         byte shown = artwork ? (byte)1 : WithGradient(original, target, local && placed, input, now);
+        if (!wanted || artwork || strip?.HasArtwork != true || refusedAt == 0 && alpha > 1)
+            refusedAt = 0;
+        else
+        {
+            // Lighting the whole bar for a moment is worse than showing the
+            // last picture a little longer. Then blend over to the native bar.
+            if (refusedAt == 0)
+                refusedAt = now;
+            long late = now - refusedAt - StripGrace;
+            shown = late <= 0 ? alpha : (byte)Math.Clamp(late * 255 / NativeRamp, Math.Min(alpha, target), target);
+        }
+        bool blending = refusedAt != 0 && shown < target;
         Apply(original, shown);
-        Report(original, now, target != 0 && !(placed && alpha == shown && (artwork || bar.Bounds == original.Dock)));
-        TraceState($"{(covered ? "covered " : "")}{(input.Hold ? "hold " : "")}{(input.OverApp ? "overapp " : "")}" +
-            $"{(target == 0 ? "hidden" : artwork ? "strip" : "native")}{(target != 0 && !placed ? " UNPLACED" : "")}");
+        if (!artwork && !blending)
+            strip?.Hide(); // after the native bar took over, so neither is missing for a frame
+        if (preferences.CacheIconArtwork && alpha > 1)
+            map.ContinueFrom(alpha);
+        Report(original, now, target != 0 && !blending && !(placed && alpha == shown && (artwork || bar.Bounds == original.Dock)));
+        string picture = target == 0 ? "hidden" : artwork ? "strip" : blending ? "strip kept" : "native";
+        string why = target == 0 || artwork || !preferences.CacheIconArtwork ? "" :
+            wanted ? $": strip {(placed ? strip?.Refusal : "waits for the bar")}" : input.Hold ? "" : input.FocusedIdle is null ? ": fading" : ": bar in use";
+        string state = $"{(covered ? "covered " : "")}{(input.Hold ? "hold " : "")}{(input.OverApp ? "overapp " : "")}{picture}";
+        string after = target != 0 && !placed ? " UNPLACED" : "";
+        // The reason alone can change on every frame, because the clock does not advance on each one.
+        TraceState($"{state}{(input.FocusedIdle is null ? "" : "+")}{after}", state + why + after);
     }
 
     // Explorer has one opacity for the whole bar. Without cached artwork, live
@@ -383,11 +408,31 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         }
         // Keep sampling during clicks and menus, so the bar does not restart from black afterwards.
         var radius = FadeSettings.Radius(preferences.Multiplier, original.Primary.Bounds.Size, preferences.FullyVisibleReach);
-        map.Sample(original.Dock, input.Pointer, radius, preferences.LocalTaskbarFade, preferences.TailMilliseconds,
-            preferences.IdleFadeMilliseconds, now, preferences.SmoothingMilliseconds);
-        byte focus = input.Hold ? (byte)255 : input.FocusedIdle is { } idle
+        long? rested = SinceUse(input, original.Dock, now);
+        byte whole = input.Hold ? (byte)255 : rested is { } idle
             ? IdleFade.Strength(idle, preferences.IdleFadeMilliseconds) : (byte)0;
-        return focus != 0 && focus >= map.Peak ? (focus, false) : (map.Peak, preferences.LocalTaskbarFade || map.Peak < 255);
+        map.Sample(original.Dock, input.Pointer, radius, preferences.LocalTaskbarFade, preferences.TailMilliseconds,
+            preferences.IdleFadeMilliseconds, now, preferences.SmoothingMilliseconds, whole);
+        // Windows shows a bar in use itself, once the artwork has faded up to one brightness.
+        // In HDR it would show a partial brightness differently from the artwork, so only the full one.
+        bool native = map.Uniform && (whole != 0 || preferences.LocalTaskbarFade && alpha > 1) &&
+            (map.Peak == 255 || !preferences.CacheIconArtwork || !HdrBlend.Active);
+        return (map.Peak, !native && (preferences.LocalTaskbarFade || map.Peak < 255));
+    }
+
+    // Moving the pointer on a bar in use keeps it up, but does not wake one that has faded out.
+    private long? SinceUse(TaskbarInput input, Rectangle dock, long now)
+    {
+        if (input.FocusedIdle is not { } idle)
+        {
+            usedAt = 0;
+            return null;
+        }
+        if (lastPointerMotion == now && input.Pointer is { } at && dock.Contains(at) &&
+            IdleFade.Strength(now - usedAt, preferences.IdleFadeMilliseconds) != 0)
+            usedAt = now;
+        usedAt = Math.Max(usedAt, now - idle);
+        return now - usedAt;
     }
 
     // The full read asks Explorer and can take tens of milliseconds, so it runs elsewhere.
@@ -504,11 +549,11 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         StatusChanged?.Invoke();
     }
 
-    private void TraceState(string text)
+    private void TraceState(string state, string text)
     {
-        if (traced == text)
+        if (traced == state)
             return;
-        traced = text;
+        traced = state;
         Trace(text);
     }
 

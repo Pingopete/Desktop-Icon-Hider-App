@@ -24,9 +24,14 @@ internal readonly record struct FadeRadius(double Outer, double FullyVisibleReac
             return 0;
         if (distance >= Outer)
             return 255;
+        return (byte)Math.Clamp(Math.Round(ExactCover(distance)), 1, 254);
+    }
 
-        double t = (distance - Full) / (Outer - Full);
-        return (byte)Math.Clamp(Math.Round(255 * t * t * (3 - 2 * t)), 1, 254);
+    // The same curve before rounding, from 0 to 255.
+    internal double ExactCover(double distance)
+    {
+        double t = Math.Clamp((distance - Full) / (Outer - Full), 0, 1);
+        return 255 * t * t * (3 - 2 * t);
     }
 }
 

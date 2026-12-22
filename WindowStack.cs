@@ -44,6 +44,23 @@ internal static class WindowStack
         return false;
     }
 
+    // The window that keeps the user from seeing the strip in place of the transparent bar, or 0.
+    // The strip does not have to be the one in front: around Start and thumbnail previews Explorer lifts
+    // the bar to a band no app can enter, and walking up from the strip does not even meet it there.
+    // A tooltip or preview over a part of the dock is fine too.
+    internal static nint Obstruction(nint bar, nint strip, Rectangle dock)
+    {
+        if (!Native.TryGetVisibleFrame(strip, out Rectangle frame) || frame != dock)
+            return strip;
+        nint lower = IsAbove(bar, strip) ? strip : bar, upper = lower == bar ? strip : bar;
+        int guard = 0;
+        for (nint w = Native.GetWindow(lower, Native.GwPrevious); w != 0 && w != upper && guard++ < 4000; w = Native.GetWindow(w, Native.GwPrevious))
+            if (Native.TryGetVisibleFrame(w, out Rectangle other) && other.IntersectsWith(dock) &&
+                Rectangle.Intersect(other, dock).Width * 2 >= dock.Width)
+                return w;
+        return 0;
+    }
+
     internal static bool EnsureCovers(nint bar, nint strip, Rectangle dock)
     {
         if (Covers(bar, strip, dock))
@@ -56,8 +73,11 @@ internal static class WindowStack
             anchor = top ? -1 : 0;
         if (Native.IsIconic(strip))
             Native.ShowWindow(strip, 4);
-        return Native.SetWindowPos(strip, anchor, dock.X, dock.Y, dock.Width, dock.Height, Quiet | Native.SwpShowWindow) &&
-            Covers(bar, strip, dock);
+        bool Place(nint after) =>
+            Native.SetWindowPos(strip, after, dock.X, dock.Y, dock.Width, dock.Height, Quiet | Native.SwpShowWindow);
+        // Windows refuses a place next to a window that has just closed or is of a higher band.
+        nint front = top ? -1 : 0;
+        return (Place(anchor) || anchor != front && Place(front)) && Covers(bar, strip, dock);
     }
 
     [DllImport("user32.dll")]

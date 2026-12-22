@@ -4,7 +4,7 @@ using System.Diagnostics; using System.Runtime.InteropServices; using System.Tex
 // that lose, slide and hide (--taskbar-windows), and window coverage (--taskbar-coverage).
 internal static partial class Integration
 {
- static class TaskbarSim {
+ static partial class TaskbarSim {
  static StringBuilder R=new(); static void L(string s)=>R.AppendLine(s);
  const uint NA=0x10,NM=2,NS=1,NZ=4;
  sealed class Win: NativeWindow { public Win(string t,Rectangle r,int ex){CreateHandle(new CreateParams{Caption=t,Style=unchecked((int)0x90000000),ExStyle=ex,X=r.X,Y=r.Y,Width=r.Width,Height=r.Height});}
@@ -19,14 +19,16 @@ internal static partial class Integration
   public TaskbarSnapshot? Read()=>Gone?null:S; public bool SetAutoHide(TaskbarWindow w,uint x)=>true; public bool SetWorkArea(Rectangle r){ S=S with{Displays=[.. S.Displays.Select(d=>d.Primary?d with{Work=r}:d)]}; return true; }
   bool Is(TaskbarWindow w)=>w.Handle==S.Window.Handle;
   public bool SetLayered(TaskbarWindow w,int e,bool on){ if(!Is(w)||e!=S.ExtendedStyle)return false; Sets++; S=S with{ExtendedStyle=on?e|0x80000:e&~0x80000}; return true;}
-  public bool SetAlpha(TaskbarWindow w,byte a){ if(!Is(w)||(S.ExtendedStyle&0x80000)==0)return false; Sets++; A=a; return true;}
+  public bool SetAlpha(TaskbarWindow w,byte a){ if(!Is(w)||(S.ExtendedStyle&0x80000)==0)return false; Sets++; A=a; Seen.Note(this); return true;}
+  public readonly Eye Seen=new();
   public bool ReadAlpha(TaskbarWindow w,out byte a){a=A;return Is(w)&&(S.ExtendedStyle&0x80000)!=0;}
   public bool EnsureDocked(TaskbarWindow w,Rectangle d){ if(!Is(w))return false; if(S.Original!=d){Sets++;S=S with{Original=d};} return true;}
   public void RestorePosition(TaskbarWindow w,Rectangle o, bool wait = true){ if(Is(w)&&S.Original!=o){Sets++;S=S with{Original=o};} }
   public BarStatus? Observe(TaskbarWindow w)=>Is(w)?new(S.Original,S.ExtendedStyle,(S.ExtendedStyle&0x80000)!=0?A:null,Front):null;
   public void Raise(TaskbarWindow w){Raises++;Front=true;} public ITaskbarStrip? OpenStrip(TaskbarSnapshot x)=>Art=new Strip(this); public ITaskbarGradient? OpenGradient(TaskbarSnapshot x)=>Sides=new Grad(this); }
  sealed class Grad(Mem m): ITaskbarGradient { public bool Shown,Dead; public bool Ready=>true; public bool Update(TaskbarFadeMap? f){ Shown=f is not null&&f.Peak!=0&&m.GradientOk; return m.GradientOk; } public void Hide()=>Shown=false; public void Dispose(){Shown=false;Dead=true;} }
- sealed class Strip(Mem m): ITaskbarStrip { public bool Shown; public bool HasArtwork=>true; public void Warm(long n,bool o,bool d){} public bool Present(ReadOnlySpan<byte> o,long n)=>Shown=m.StripOk; public void Hide()=>Shown=false; public void Dispose()=>Shown=false; }
+ sealed class Strip(Mem m): ITaskbarStrip { public bool Shown; public byte[] Columns=[]; public bool HasArtwork=>true; public string Refusal=>"behind TestPopup"; public void Warm(long n,bool o,bool d){}
+  public bool Present(ReadOnlySpan<float> o,long n){ if(m.StripOk){Shown=true;Columns=Array.ConvertAll(o.ToArray(),v=>(byte)MathF.Round(v));m.Seen.Note(m);} return m.StripOk; } public void Hide(){ if(!Shown)return; Shown=false; m.Seen.Note(m); } public void Dispose()=>Shown=false; }
 
  static void Ctl(){ int n=0; var dock=new Rectangle(0,2120,3840,40); var hid=dock with{Y=2158}; TaskbarSnapshot Base()=>Snap(1000,dock);
   var near=new TaskbarInput(new Point(300,2119),false,false); var idle=new TaskbarInput(null,false,false); var full=new TaskbarInput(null,false,true);
@@ -91,6 +93,7 @@ internal static partial class Integration
   var ev=new (string n,Action a)[]{ ("auto-hide slide 180 ms",()=>q.Enqueue(()=>Slide(15))), ("slide without pumping 240 ms",()=>q.Enqueue(()=>Slide(20))), ("Win+D: bar loses topmost, desktop raised",()=>{ q.Enqueue(()=>Native.SetWindowPos(bar,-2,0,0,0,0,NA|NM|NS)); Pump(1); Thread.Sleep(20); Native.SetWindowPos(desk.Handle,0,0,0,0,0,NA|NM|NS); }), ("bar re-raised above strip",()=>q.Enqueue(()=>Native.SetWindowPos(bar,-1,0,0,0,0,NA|NM|NS))), ("strip hidden by someone",()=>Native.ShowWindow(sh.Art!.Handle,0)), ("strip minimized",()=>Native.ShowWindow(sh.Art!.Handle,6)), ("strip moved",()=>Native.SetWindowPos(sh.Art!.Handle,0,900,900,0,0,NA|NS|NZ)), ("layered bit cleared",()=>q.Enqueue(()=>sh.SetLayered(default,Native.GetWindowLong(bar,-20),false))), ("alpha 77",()=>sh.SetAlpha(default,77)), ("explorer hangs 600 ms, bar undocked",()=>q.Enqueue(()=>{Native.SetWindowPos(bar,0,0,598,0,0,NS|NA|NZ);Thread.Sleep(600);})) };
   foreach(var (n,a) in ev){ inp=near; Pump(500); bool pre=Strip(); worst=0; var s=Stopwatch.StartNew(); a(); long first=-1,good=-1,unseen=0,lt=0; while(s.ElapsedMilliseconds<2500){ Pump(2); bool l=Strip(); long tn=s.ElapsedMilliseconds; if(!Seen())unseen+=tn-lt; lt=tn; if(!l&&first<0)first=s.ElapsedMilliseconds; if(!l)good=-1; else if(good<0)good=s.ElapsedMilliseconds; } L($"{(pre&&good>=0?"PASS":"FAIL")} {n}: pre={pre} broken at {first} ms, strip correct for good from {good} ms; fade picture wrong for {unseen} ms in total; longest UI tick {worst:F0} ms; {c.Status}"); }
   inp=near; int lose=0; c.StatusChanged+=()=>{ if(c.Suspended)lose++; }; for(int i=0;i<10;i++){ q.Enqueue(()=>Slide(15)); Pump(700);} Pump(500); L($"{(Strip()&&lose==0?"PASS":"FAIL")} slide every 700 ms for 7 s: leases lost {lose}, {c.Status}");
+  Popups(sh,bar,tip,q,()=>inp=near,()=>inp=idle,Strip);
   // The clock and the buttons change while the bar is hidden.
   inp=idle; Pump(400); Clock=200; q.Enqueue(()=>InvalidateRect(bar,0,true)); Pump(200); inp=near;
   var seen=Stopwatch.StartNew(); long fresh=-1;
@@ -106,9 +109,9 @@ internal static partial class Integration
   bool C(nint fg)=>new DesktopCoverage(false).IsCovered(sc,fg,1);
   void E(string n,bool want,bool got)=>L($"{(want==got?"PASS":"FAIL")} {n}: covered={got}");
   Top(app);Top(game); E("game in front",true,C(game)); E("game visible, desktop on display 2 clicked",true,C(work)); E("game visible, foreground 0",true,C(0)); E("game visible, app on display 2 active",true,C(app2)); Top(app); E("app active in front of game (same pid in this fixture => stays covered)",true,C(app)); Top(work); E("Win+D: desktop raised over game",false,C(work)); }
- internal static void Run(StringBuilder report,string path,Action what){ Dir=Path.GetDirectoryName(Path.GetFullPath(path))!; R.Clear(); try{ what(); } finally { report.Append(R); } if(R.ToString().Contains("FAIL")) throw new InvalidOperationException("A taskbar scenario failed."); }
- internal static void States()=>Ctl(); internal static void Windows()=>Real(); internal static void Coverage()=>Cover();
- internal static int Guard(string token){ string b=$"Local\\DesktopIconHider.NativeTaskbar.{token}."; try{ using var r=EventWaitHandle.OpenExisting(b+"ready"); using var d=EventWaitHandle.OpenExisting(b+"done"); using var y=EventWaitHandle.OpenExisting(b+"retry"); r.Set(); return WaitHandle.WaitAny([d,y],60000)==0?0:1; }catch{return 1;} }
+ internal static void Run(StringBuilder report,string path,Action what){ Dir=Path.GetFullPath(path)+$".{Environment.ProcessId}"; Directory.CreateDirectory(Dir); R.Clear(); try{ what(); } finally { report.Append(R); Directory.Delete(Dir,true); } if(R.ToString().Contains("FAIL")) throw new InvalidOperationException("A taskbar scenario failed."); }
+ internal static void States(){ Ctl(); FocusAndHandover(); } internal static void Windows()=>Real(); internal static void Coverage()=>Cover();
+ internal static int Guard(string token){ string b=$"Local\\DesktopIconHider.NativeTaskbar.{token}."; try{ using var r=EventWaitHandle.OpenExisting(b+"ready"); using var d=EventWaitHandle.OpenExisting(b+"done"); using var y=EventWaitHandle.OpenExisting(b+"retry"); r.Set(); return WaitHandle.WaitAny([d,y],180000)==0?0:1; }catch{return 1;} }
 }
 }
 #endif

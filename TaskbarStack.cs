@@ -10,8 +10,14 @@ internal interface ITaskbarStrip : IDisposable
 {
     bool HasArtwork { get; }
     void Warm(long now, bool nativeIsOpaque, bool refreshWhileDimmed);
-    // True only if the artwork is verifiably on screen, directly over the bar, in this call.
-    bool Present(ReadOnlySpan<byte> opacity, long now);
+    // Keeps the picture equal to what Explorer paints. Call it on every frame while the bar is lit.
+    void Follow(long now, bool pointerOnBar) { }
+    // One opacity from 0 to 255 for every column, or one for the whole bar.
+    // True only if the artwork is verifiably what the user sees of the bar, in this call.
+    // Otherwise it stays as it was, and the caller decides when to hide it.
+    bool Present(ReadOnlySpan<float> opacity, long now);
+    // For the log only: why Present last returned false.
+    string Refusal => "";
     void Hide();
 }
 

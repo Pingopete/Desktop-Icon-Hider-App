@@ -165,6 +165,28 @@ internal static class ArtworkBitmap
         return (int)(blue | green << 8 | red << 16 | alpha << 24);
     }
 
+    // Both in units of 2^-24. A fraction of at least 1 - rounding goes up. All
+    // channels share it, so a color never exceeds its alpha.
+    internal static int ScalePixel(int pixel, uint scale, uint rounding)
+    {
+        uint value = (uint)pixel;
+        uint blue = ((value & 255) * scale + rounding) >> 24;
+        uint green = (((value >> 8) & 255) * scale + rounding) >> 24;
+        uint red = (((value >> 16) & 255) * scale + rounding) >> 24;
+        uint alpha = ((value >> 24) * scale + rounding) >> 24;
+        return (int)(blue | green << 8 | red << 16 | alpha << 24);
+    }
+
+    // Interleaved gradient noise: an even, fine pattern that depends only on
+    // the position, so a still picture never shimmers.
+    internal static uint Dither(int x, int y)
+    {
+        const uint across = (uint)(0.06711056 * 4294967296), down = (uint)(0.00583715 * 4294967296);
+        const ulong spread = (ulong)(52.9829189 * 16777216);
+        uint phase = (uint)x * across + (uint)y * down;
+        return (uint)(phase * spread >> 24) >> 8;
+    }
+
     [DllImport("gdi32.dll")] private static extern int GetObjectW(nint handle, int bytes, out NativeBitmap value);
     [DllImport("gdi32.dll")] private static extern int GetDIBits(nint dc, nint bitmap, uint first, uint lines,
         [Out] int[] pixels, ref BitmapInfo info, uint usage);

@@ -22,6 +22,7 @@ internal static partial class Integration
         if (args is not [var mode, var path])
             return 2;
         var report = new StringBuilder();
+        HdrBlend.Override = false; // the expected pixels do not depend on this display
         try
         {
             switch (mode)
@@ -51,10 +52,15 @@ internal static partial class Integration
                 case "--wide-owned": RunWideOwned(report); break;
 #if NATIVE_TASKBAR_FADE
                 case "--taskbar-states": TaskbarSim.Run(report, path, TaskbarSim.States); break;
+                case "--taskbar-states-hdr": HdrBlend.Override = true; TaskbarSim.Run(report, path, TaskbarSim.States); break;
                 case "--taskbar-windows": TaskbarSim.Run(report, path, TaskbarSim.Windows); break;
+                case "--hdr-fade": RunHdrFade(report); break;
+                case "--strip-steps": RunStripSteps(report); break;
                 case "--taskbar-coverage": TaskbarSim.Run(report, path, TaskbarSim.Coverage); break;
+                case "--taskbar-hover": TaskbarSim.Run(report, path, TaskbarSim.Hover); break;
 #endif
                 case "--icon-transitions": RunIconTransitions(report); break;
+                case "--desktop-return": RunDesktopReturn(report, path); break;
                 case "--hover-plates": RunHoverPlates(report); break;
                 case "--native-compare": RunNativeCompare(report, path); break;
                 case "--tile-compare": RunTileCompare(report, path); break;

@@ -143,6 +143,9 @@ internal static partial class Integration
             return;
         CheckDesktopInteraction(report);
         CheckArtworkSettings(report, path);
+#if NATIVE_TASKBAR_FADE
+        RunStripSteps(report);
+#endif
         CheckDesktopCoverage(report);
         using var context = new HiderContext(path, registerHotkey: false);
         var binding = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;

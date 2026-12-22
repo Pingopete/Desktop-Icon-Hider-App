@@ -146,22 +146,6 @@ internal static class Native
     [DllImport("user32.dll")]
     private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
 
-    // Time since the last keyboard or pointer input in this session.
-    internal static long InputIdleTime()
-    {
-        var info = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
-        return GetLastInputInfo(ref info) ? unchecked((uint)Environment.TickCount - info.Time) : 0;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct LastInput
-    {
-        internal uint Size, Time;
-    }
-
-    [DllImport("user32.dll")]
-    private static extern bool GetLastInputInfo(ref LastInput info);
-
     [DllImport("user32.dll")]
     internal static extern int GetSystemMetrics(int index);
 

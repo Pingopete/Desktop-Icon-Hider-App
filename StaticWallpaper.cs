@@ -47,7 +47,7 @@ internal sealed class StaticWallpaper
 
             settings.GetWallpaper(monitorId, out string path);
             if (string.IsNullOrEmpty(path))
-                return (color, null);
+                return PictureMissing() ? null : (color, null);
             settings.GetPosition(out WallpaperPosition position);
             var file = new FileInfo(path);
             var source = new Source(path, file.LastWriteTimeUtc, file.Length, primary, desktop, position, color);
@@ -73,6 +73,12 @@ internal sealed class StaticWallpaper
                 Marshal.ReleaseComObject(settings);
         }
     }
+
+    // Windows goes on showing a picture whose file is gone, but reports no picture in every
+    // second answer. The background color would then be wrong.
+    private static bool PictureMissing() =>
+        Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WallPaper", null) is string { Length: > 0 } path &&
+        !File.Exists(path);
 
     internal static StaticWallpaper Render(Image image, Rectangle primary, Rectangle desktop,
         WallpaperPosition position, Color color)

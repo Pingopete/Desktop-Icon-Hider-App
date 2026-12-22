@@ -38,11 +38,14 @@ internal sealed record DesktopItems(nint Desktop, nint List, Rectangle Monitor, 
         try
         {
             WallpaperEngineLayer? live = WallpaperEngineLayer.Find(desktop, monitor, WallpaperEngineLayer.RunningRenderers());
+            if (live is null && previous?.Desktop == desktop && previous.Live?.HostAvailable() == true)
+                live = previous.Live;
             if (live is not null)
                 return ReadLayout(Color.Empty, live, null);
 
             if (StaticWallpaper.Read(monitor, previous?.Picture) is not { } windows)
-                return UnavailableOn(monitor, "Windows wallpaper is temporarily unavailable", wallpaperBlocked: true);
+                return WallpaperEngineLayer.FindHost(desktop, monitor) is { } host ? ReadLayout(Color.Empty, host, null) :
+                    UnavailableOn(monitor, "Windows wallpaper is temporarily unavailable", wallpaperBlocked: true);
 
             return ReadLayout(windows.Color, null, windows.Picture);
         }
@@ -71,9 +74,9 @@ internal sealed record DesktopItems(nint Desktop, nint List, Rectangle Monitor, 
         if (Native.GetShellWindow() == 0)
             return default;
 
-        var visited = new HashSet<nint>();
-        for (nint desktop = Native.GetTopWindow(0); desktop != 0 && visited.Add(desktop);
-             desktop = Native.GetWindow(desktop, Native.GwNext))
+        // One call for the whole order: a popup that closes halfway would end a walk
+        // from window to window before it reaches the desktop.
+        foreach (nint desktop in WindowStack.Snapshot())
         {
             if (Native.WindowClass(desktop) is not ("Progman" or "WorkerW") ||
                 !Native.IsWindowVisible(desktop))

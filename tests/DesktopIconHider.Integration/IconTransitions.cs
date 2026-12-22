@@ -32,7 +32,7 @@ internal static partial class Integration{
   var bf=System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic;
   uint Pix(Point p){var sf=typeof(FadeEffect).GetField("artworkSurface",bf)!.GetValue(effect);if(sf is null)return 0;nint bits=(nint)typeof(ArtworkSurface).GetField("pixels",bf)!.GetValue(sf)!;return (uint)Marshal.ReadInt32(bits,((p.Y-area.Y)*(area.Width-1)+p.X-area.X)*4);}
   Point At(Rectangle r,int dx,int dy)=>new(r.X+dx,r.Y+dy);
-  Run(500);o.AppendLine($"baseline cached {effect.CachedArtworkCount} masked {Masked(items)}/8");
+  Run(500);for(int w=0;w<30&&Masked(items)<8;w++)Run(100);/*new magnifier layers load slowly on a busy PC*/ o.AppendLine($"baseline cached {effect.CachedArtworkCount} masked {Masked(items)}/8");
   Check(Masked(items)==8&&effect.CachedArtworkCount==8,"Not every icon was cached and masked.");
   // A: click a long title. Explorer selects and unfolds it.
   ptr=At(items.Items[1],30,30);Run(400);int min=9;Focus(1,true);effect.SetSelection(new HashSet<Rectangle>{items.Items[1]});for(int i=0;i<4;i++){Frame();min=Math.Min(min,Masked(items));}

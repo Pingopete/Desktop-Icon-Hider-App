@@ -107,6 +107,9 @@ internal sealed class IconCover : NativeWindow, IDisposable
         }
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool UpdateWindow(nint handle);
+
     [DllImport("gdi32.dll")]
     private static extern nint CreateRectRgn(int left, int top, int right, int bottom);
 
@@ -140,6 +143,8 @@ internal sealed class IconCover : NativeWindow, IDisposable
         return Native.SetWindowPos(Handle, anchor, 0, 0, 0, 0,
             Native.SwpNoMove | Native.SwpNoSize | Native.SwpNoActivate | Native.SwpShowWindow);
     }
+
+    internal void PaintNow() => UpdateWindow(Handle);
 
     internal void Hide() => Native.ShowWindow(Handle, 0);
 
