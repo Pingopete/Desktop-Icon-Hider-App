@@ -31,7 +31,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private TaskbarLease? lease;
     private TaskbarWatchdog? watchdog;
     private byte alpha;
-    private bool covered, parked;
+    private bool covered, parked, stripLit;
     private long leasedAt, nextLayout;
     private Retry styleRetry, alphaRetry, dockRetry, raiseRetry;
     private Task<TaskbarSnapshot?>? layout;
@@ -43,6 +43,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private int gradientFailures;
     private long gradientRetry;
     private long lookChangedAt;
+    private bool renewAgain;
     private long lastPointerMotion;
     private Point? lastPointer;
     private long usedAt;
@@ -102,7 +103,11 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     }
 
     // The theme or accent changed. Take a new picture once Explorer has repainted.
-    internal void LookChanged() => lookChangedAt = Environment.TickCount64;
+    internal void LookChanged()
+    {
+        lookChangedAt = Environment.TickCount64;
+        renewAgain = true;
+    }
 
     internal string Diagnose()
     {
@@ -116,8 +121,10 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         long now = Environment.TickCount64;
         if (lookChangedAt != 0 && now - lookChangedAt > 1500)
         {
-            lookChangedAt = 0;
-            DropStrip();
+            // Once more later, in case Explorer was not finished yet.
+            lookChangedAt = renewAgain ? now + 2500 : 0;
+            renewAgain = false;
+            strip?.Renew();
         }
         if (state == State.Waiting && now >= nextTry)
             TryLease(now);
@@ -211,7 +218,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         now = Environment.TickCount64;
         state = State.Leased;
         alpha = 0;
-        covered = parked = false;
+        covered = parked = stripLit = false;
         layout = null;
         layoutMisses = 0;
         leasedAt = now;
@@ -251,6 +258,9 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             lastPointer = input.Pointer;
             lastPointerMotion = now;
         }
+        // At opacity 0 Windows finds the window below the bar, although the user sees the bar there.
+        if (stripLit && alpha == 0 && input.Pointer is { } spot && original.Dock.Contains(spot))
+            input = input with { OverApp = false };
         covered = input.Fullscreen;
         var (target, local) = Target(input, original, now);
         if (!covered || target != 0)
@@ -320,7 +330,11 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         timer!.Interval = target == 0 ? 16 : 8;
         bool wanted = target != 0 && local;
         bool artwork = wanted && placed && strip?.Present(map.Levels, now) == true;
-        byte shown = artwork ? (byte)1 : WithGradient(original, target, local && placed, input, now);
+        // Windows passes clicks through at 0. But at 1, HDR already lets bright icons shimmer
+        // through along the whole bar, so not before the pointer is about to reach it.
+        byte below = input.Pointer is { } at &&
+            Rectangle.Inflate(original.Dock, original.Dock.Height, original.Dock.Height).Contains(at) ? (byte)1 : (byte)0;
+        byte shown = artwork ? below : WithGradient(original, target, local && placed, input, now);
         if (!wanted || artwork || strip?.HasArtwork != true || refusedAt == 0 && alpha > 1)
             refusedAt = 0;
         else
@@ -330,10 +344,11 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
             if (refusedAt == 0)
                 refusedAt = now;
             long late = now - refusedAt - StripGrace;
-            shown = late <= 0 ? alpha : (byte)Math.Clamp(late * 255 / NativeRamp, Math.Min(alpha, target), target);
+            shown = late <= 0 ? Math.Max(alpha, below) : (byte)Math.Clamp(late * 255 / NativeRamp, Math.Min(alpha, target), target);
         }
         bool blending = refusedAt != 0 && shown < target;
         Apply(original, shown);
+        stripLit = artwork || blending;
         if (!artwork && !blending)
             strip?.Hide(); // after the native bar took over, so neither is missing for a frame
         if (preferences.CacheIconArtwork && alpha > 1)

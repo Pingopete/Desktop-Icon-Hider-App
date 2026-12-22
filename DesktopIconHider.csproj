@@ -11,7 +11,7 @@
     <DefineConstants Condition="'$(EnableNativeTaskbarFade)' == 'true'">$(DefineConstants);NATIVE_TASKBAR_FADE</DefineConstants>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.1.5</Version>
+    <Version>1.1.6</Version>
     <AssemblyTitle>Desktop Icon Hider</AssemblyTitle>
     <Product>Desktop Icon Hider</Product>
   </PropertyGroup>

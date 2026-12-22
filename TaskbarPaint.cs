@@ -10,7 +10,7 @@ namespace DesktopIconHider;
 internal sealed unsafe class TaskbarPaint : IDisposable
 {
     // Not premultiplied, so it cannot be mistaken for something Explorer paints.
-    private const int Unpainted = 0x01ff00ff;
+    internal const int Unpainted = 0x01ff00ff;
 
     private readonly nint window;
     private readonly Rectangle dock;

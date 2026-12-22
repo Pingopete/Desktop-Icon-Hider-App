@@ -10,6 +10,8 @@ internal interface ITaskbarStrip : IDisposable
 {
     bool HasArtwork { get; }
     void Warm(long now, bool nativeIsOpaque, bool refreshWhileDimmed);
+    // The look of Windows changed. The picture stays until there is a new one.
+    void Renew() { }
     // Keeps the picture equal to what Explorer paints. Call it on every frame while the bar is lit.
     void Follow(long now, bool pointerOnBar) { }
     // One opacity from 0 to 255 for every column, or one for the whole bar.

@@ -8,8 +8,8 @@ internal static partial class Integration
  static StringBuilder R=new(); static void L(string s)=>R.AppendLine(s);
  const uint NA=0x10,NM=2,NS=1,NZ=4;
  sealed class Win: NativeWindow { public Win(string t,Rectangle r,int ex){CreateHandle(new CreateParams{Caption=t,Style=unchecked((int)0x90000000),ExStyle=ex,X=r.X,Y=r.Y,Width=r.Width,Height=r.Height});}
-  protected override void WndProc(ref Message m){ if(m.Msg==0xF||m.Msg==0x317||m.Msg==0x318){ nint dc=m.Msg==0xF?Native.BeginPaint(m.HWnd,out var ps):m.WParam; Native.PaintStruct p=default; using(var g=Graphics.FromHdc(dc)){ Native.TryGetWindowBounds(m.HWnd,out var b); for(int x=0;x<b.Width;x+=8){using var br=new SolidBrush(Color.FromArgb((x/8*3)%255,(x/8*7)%255,x>=752?Clock:120)); g.FillRectangle(br,x,0,8,b.Height);} } if(m.Msg==0xF)Native.EndPaint(m.HWnd,in p); return;} base.WndProc(ref m);} }
- static volatile int Clock=120; // the last 48 pixels stand in for the clock
+  protected override void WndProc(ref Message m){ if(m.Msg==0xF||m.Msg==0x317||m.Msg==0x318){ nint dc=m.Msg==0xF?Native.BeginPaint(m.HWnd,out var ps):m.WParam; Native.PaintStruct p=default; using(var g=Graphics.FromHdc(dc)){ Native.TryGetWindowBounds(m.HWnd,out var b); for(int x=0;x<b.Width;x+=8){using var br=new SolidBrush(Color.FromArgb((x/8*3+Shift)%255,(x/8*7+Shift)%255,x>=752?Clock:120)); g.FillRectangle(br,x,0,8,b.Height);} } if(m.Msg==0xF)Native.EndPaint(m.HWnd,in p); return;} base.WndProc(ref m);} }
+ static volatile int Shift=0; static volatile int Clock=120; // the last 48 pixels stand in for the clock
  static double worst; static void Pump(int ms){var s=Stopwatch.StartNew(); do{ long a=Stopwatch.GetTimestamp(); Application.DoEvents(); worst=Math.Max(worst,(Stopwatch.GetTimestamp()-a)*1000.0/Stopwatch.Frequency); Thread.Sleep(1);}while(s.ElapsedMilliseconds<ms);}
  static TaskbarSnapshot Snap(nint bar,Rectangle dock){ using var p=Process.GetCurrentProcess(); var d=new TaskbarDisplay(1,new(0,0,dock.Width,dock.Bottom),new(0,0,dock.Width,dock.Bottom),true);
   return new(new TaskbarWindow(bar,p.Id,p.StartTime.ToUniversalTime().Ticks,p.SessionId,96),dock with{Y=dock.Bottom-2},dock,0x88,1,[d],false); }
@@ -35,6 +35,7 @@ internal static partial class Integration
   void Run(string name,Func<Mem,TaskbarFadeController,Action<TaskbarInput>,string,bool> body){ var m=new Mem(Base()); string j=Path.Combine(Dir,$"c{n++}.json"); File.Delete(j); var inp=idle; using var c=new TaskbarFadeController(m,j,"--taskbar-sim-guard",_=>inp); c.Configure(new(1,CacheIconArtwork:true,LocalTaskbarFade:true,IdleFadeMilliseconds:0)); c.Toggle(true); Pump(500); bool ok=body(m,c,i=>inp=i,j); L($"{(ok?"PASS":"FAIL")} {name} | {c.Status} active={c.Active} waiting={c.Suspended} alpha={m.A} strip={m.Art?.Shown} layered={(m.S.ExtendedStyle&0x80000)!=0} y={m.S.Original.Y} journal={File.Exists(j)}"); c.Toggle(false); if((m.S.ExtendedStyle&0x80000)!=0&&!m.Gone||File.Exists(j)&&!m.Gone)L("   FAIL left behind"); }
   bool Lit(Mem m)=>m.S.Original==dock&&m.Front&&(m.A==1&&m.Art!.Shown||m.A>1&&!m.Art!.Shown);
   Run("reveal/hide x5",(m,c,set,j)=>{ for(int i=0;i<5;i++){ set(near); Pump(350); if(!Lit(m)||m.A!=1)return false; set(idle); Pump(350); if(m.A!=0||m.Art!.Shown)return false;} return true; });
+  Run("the bar below the strip is invisible until the pointer is close",(m,c,set,j)=>{ set(new(new Point(300,2000),false,false)); Pump(400); bool far=m.A==0&&m.Art!.Shown; set(near); Pump(100); bool close=m.A==1&&m.Art!.Shown; set(new(new Point(300,2000),false,false)); Pump(100); return far&&close&&m.A==0&&m.Art!.Shown; });
   Run("strip refuses: native brightness, never 1",(m,c,set,j)=>{ m.StripOk=false; set(near); Pump(500); bool a=m.A==255; m.StripOk=true; Pump(300); return a&&m.A==1&&m.Art!.Shown; });
   Run("bar behind desktop after Win+D",(m,c,set,j)=>{ set(full); Pump(300); if(m.A!=0||m.S.Original!=hid)return false; int before=m.Sets; m.Front=false; Pump(400); if(m.Raises!=0||m.Sets!=before)return false; set(near); Pump(500); return m.Raises>0&&Lit(m); });
   Run("Start over fullscreen",(m,c,set,j)=>{ set(full); Pump(200); set(full with{Hold=true}); Pump(200); bool a=m.A==255; set(full); Pump(200); return a&&m.A==0&&m.S.Original==hid; });
@@ -99,6 +100,15 @@ internal static partial class Integration
   var seen=Stopwatch.StartNew(); long fresh=-1;
   while(seen.ElapsedMilliseconds<4000&&fresh<0){ Pump(5); if((StripPixel(sh.Art!)&255)==200)fresh=seen.ElapsedMilliseconds; }
   L($"{(fresh is >=0 and <1500?"PASS":"FAIL")} changed clock is shown after {fresh} ms");
+  // A lost picture comes back while the bar is hidden, and an old one stays until then.
+  inp=idle; Pump(500); byte Bright(){ sh.ReadAlpha(default,out byte a); return a; }
+  bool gone=false; byte lit=0; long back=-1; c.Configure(new(1,LocalTaskbarFade:true,IdleFadeMilliseconds:0)); Pump(60); gone=!c.HasCachedArtwork; c.Configure(new(1,CacheIconArtwork:true,LocalTaskbarFade:true,IdleFadeMilliseconds:0));
+  var lost=Stopwatch.StartNew(); while(lost.ElapsedMilliseconds<3000&&back<0){ Pump(5); lit=Math.Max(lit,Bright()); if(c.HasCachedArtwork)back=lost.ElapsedMilliseconds; }
+  L($"{(gone&&back is >=0 and <600&&lit==0?"PASS":"FAIL")} caching off and on: lost {gone}, new picture after {back} ms, bar brightness {lit}");
+  inp=near; Pump(300); L($"{(Strip()?"PASS":"FAIL")} the first visit after that is a partial fade"); inp=idle; Pump(400);
+  Shift=90; Clock=60; q.Enqueue(()=>InvalidateRect(bar,0,true)); Pump(100); c.LookChanged(); bool always=true; long renewed=-1; lit=0; lost.Restart();
+  while(lost.ElapsedMilliseconds<4000&&renewed<0){ Pump(5); always&=c.HasCachedArtwork; lit=Math.Max(lit,Bright()); if((StripPixel(sh.Art!)&255)==60)renewed=lost.ElapsedMilliseconds; }
+  L($"{(always&&renewed is >=0 and <2300&&lit==0?"PASS":"FAIL")} new colors in Windows: a picture at all times {always}, the new one after {renewed} ms, bar brightness {lit}");
   c.Toggle(false); Native.TryGetWindowBounds(bar,out var e); L($"off: layered={(Native.GetWindowLong(bar,-20)&0x80000)!=0} y={e.Y} journal={File.Exists(j)}"); quit=true; t.Join(); }
  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct WC{public uint s;public nint p;public int a,b;public nint i,ic,cu,br;public string? m;public string c;}
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern ushort RegisterClassW(in WC c); [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern nint CreateWindowExW(int ex,string c,string t,uint st,int x,int y,int w,int h,nint p,nint m,nint i,nint z);
@@ -109,8 +119,14 @@ internal static partial class Integration
   bool C(nint fg)=>new DesktopCoverage(false).IsCovered(sc,fg,1);
   void E(string n,bool want,bool got)=>L($"{(want==got?"PASS":"FAIL")} {n}: covered={got}");
   Top(app);Top(game); E("game in front",true,C(game)); E("game visible, desktop on display 2 clicked",true,C(work)); E("game visible, foreground 0",true,C(0)); E("game visible, app on display 2 active",true,C(app2)); Top(app); E("app active in front of game (same pid in this fixture => stays covered)",true,C(app)); Top(work); E("Win+D: desktop raised over game",false,C(work)); }
+ // As on the real bar: at opacity 0 Windows finds the window below it instead, here an app.
+ static void Flick(){ var dock=new Rectangle(0,2120,3840,40);
+  foreach(int from in new[]{2000,2085}) foreach(bool refuse in new[]{false,true}){ var m=new Mem(Snap(1000,dock)); string j=Path.Combine(Dir,"f.json"); File.Delete(j); Point? at=null;
+   using var c=new TaskbarFadeController(m,j,"--taskbar-sim-guard",_=>new TaskbarInput(at,false,false,OverApp:at is {} p&&dock.Contains(p)&&m.A==0)); c.Configure(new(1,CacheIconArtwork:true,LocalTaskbarFade:true,IdleFadeMilliseconds:0)); c.Toggle(true); Pump(500);
+   at=new Point(300,from); Pump(500); bool lit=m.Art!.Shown; if(refuse){ m.StripOk=false; Pump(30); } at=new Point(300,2140); var w=Stopwatch.StartNew(); long ok=-1; while(w.ElapsedMilliseconds<600){ Pump(2); if(ok<0&&m.A!=0)ok=w.ElapsedMilliseconds; }
+   bool stays=refuse?m.A==255:m.A==1&&m.Art!.Shown; L($"{(lit&&stays&&ok is >=0 and <60?"PASS":"FAIL")} a flick onto the bar from y={from}{(refuse?" while the strip is refused":"")}: clickable after {ok} ms, stays {stays}"); c.Toggle(false); } }
  internal static void Run(StringBuilder report,string path,Action what){ Dir=Path.GetFullPath(path)+$".{Environment.ProcessId}"; Directory.CreateDirectory(Dir); R.Clear(); try{ what(); } finally { report.Append(R); Directory.Delete(Dir,true); } if(R.ToString().Contains("FAIL")) throw new InvalidOperationException("A taskbar scenario failed."); }
- internal static void States(){ Ctl(); FocusAndHandover(); } internal static void Windows()=>Real(); internal static void Coverage()=>Cover();
+ internal static void States(){ Ctl(); Flick(); FocusAndHandover(); } internal static void Windows()=>Real(); internal static void Coverage()=>Cover();
  internal static int Guard(string token){ string b=$"Local\\DesktopIconHider.NativeTaskbar.{token}."; try{ using var r=EventWaitHandle.OpenExisting(b+"ready"); using var d=EventWaitHandle.OpenExisting(b+"done"); using var y=EventWaitHandle.OpenExisting(b+"retry"); r.Set(); return WaitHandle.WaitAny([d,y],180000)==0?0:1; }catch{return 1;} }
 }
 }

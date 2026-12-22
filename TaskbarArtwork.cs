@@ -8,9 +8,10 @@ internal static class TaskbarArtwork
 
     // Paint is what Explorer itself contributed to the picture, if that could be
     // read. Known pictures show nothing but that over the backdrop we already have.
-    internal sealed record Shot(ArtworkTile Tile, int[]? Paint, bool Known);
+    // Familiar ones have the background of the last accepted picture.
+    internal sealed record Shot(ArtworkTile Tile, int[]? Paint, bool Known, bool Familiar);
 
-    internal static Task<Shot?> CaptureAsync(nint window, Size size, ArtworkTile? opaqueReference, TaskbarPaint? paint) => Task.Run(() =>
+    internal static Task<Shot?> CaptureAsync(nint window, Size size, bool opaque, ArtworkTile? reference, TaskbarPaint? paint) => Task.Run(() =>
     {
         // PrintWindow is synchronous. Let the old rendering path continue
         // if Explorer is busy, and never queue a second capture behind it.
@@ -19,24 +20,30 @@ internal static class TaskbarArtwork
         try
         {
             int[]? before = paint?.Copy();
-            if (opaqueReference is null)
+            if (opaque)
                 return NativeOpacity(window) == 255 && Capture(window, size) is { } full && NativeOpacity(window) == 255
-                    ? Finish(full) : null;
+                    ? Finish(full, false) : null;
 
             // WM_PRINT may provide the underlying artwork while the native
-            // window is dimmed. Accept it only if it still looks undimmed.
+            // window is dimmed or fully transparent. Accept it only if it still looks undimmed.
             // The first kind lacks the backdrop, and makes Explorer paint for nothing if we have its paint.
+            byte opacity = NativeOpacity(window);
             foreach (uint flags in before is null ? new uint[] { 0, 2 } : [2])
             {
-                if (Capture(window, size, flags) is { } frame && SameBackground(opaqueReference, frame))
-                    return Finish(frame);
+                if (Capture(window, size, flags) is not { } frame)
+                    continue;
+                bool familiar = reference is not null && SameBackground(reference, frame);
+                Shot shot = Finish(frame, familiar);
+                if (familiar || shot.Paint is { } own && (Undimmed(frame.Pixels, own) ||
+                    opacity == 0 && NativeOpacity(window) == 0 && Light(frame.Pixels)))
+                    return shot;
             }
             return null;
 
-            Shot Finish(ArtworkTile tile)
+            Shot Finish(ArtworkTile tile, bool familiar)
             {
                 int[]? own = before is null ? null : TaskbarPaint.Stable(before, paint!.Copy());
-                return new(tile, own, paint?.Explains(tile.Pixels, own) == true);
+                return new(tile, own, paint?.Explains(tile.Pixels, own) == true, familiar);
             }
         }
         finally { Volatile.Write(ref capturing, 0); }
@@ -45,6 +52,40 @@ internal static class TaskbarArtwork
     private static byte NativeOpacity(nint window) =>
         Native.GetLayeredWindowAttributes(window, out _, out byte alpha, out uint flags) && (flags & 2) != 0
             ? alpha : (byte)255;
+
+    // At opacity 0 a dimmed picture would be black. A light one proves that it is not dimmed.
+    private static bool Light(ReadOnlySpan<int> complete)
+    {
+        int light = 0;
+        foreach (int pixel in complete)
+            if ((pixel & 0x00c0c0c0) != 0)
+                light++;
+        return light * 2 >= complete.Length;
+    }
+
+    // Explorer's own surface never dims. A complete picture shows its paint plus as much of the
+    // background as the paint lets through, so it cannot be darker or much brighter than that.
+    internal static bool Undimmed(ReadOnlySpan<int> complete, ReadOnlySpan<int> paint)
+    {
+        int judged = 0, wrong = 0;
+        for (int i = 0; i < paint.Length; i++)
+        {
+            int pixel = paint[i], through = 255 - (int)((uint)pixel >> 24);
+            if ((pixel & 0x00c0c0c0) == 0 || pixel == TaskbarPaint.Unpainted) // near black says nothing
+                continue;
+            judged++;
+            for (int shift = 0; shift < 24; shift += 8)
+            {
+                int added = (complete[i] >> shift & 255) - (pixel >> shift & 255);
+                if (added < -4 || added > through + 4)
+                {
+                    wrong++;
+                    break;
+                }
+            }
+        }
+        return judged >= 50 && wrong * 50 <= judged;
+    }
 
     internal static bool SameBackground(ArtworkTile prior, ArtworkTile next)
     {
@@ -133,7 +174,8 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
     private ArtworkTile? opaqueReference;
     private ArtworkTile? dimmedCandidate;
     private (int Left, int Right) undrawn;
-    private bool capturingOpaque, kept;
+    private bool capturingOpaque, capturingAnew, stale, kept, wasOpaque;
+    private int missed;
     private long nextCapture, nextAdoption, lastChange;
     private int framesToSample;
     public bool HasArtwork => current is not null;
@@ -158,7 +200,12 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
                 bool matchesReference = opaqueReference is not null && Same(opaqueReference, next.Tile);
                 // A dimmed or retracting native window can return a transient
                 // frame. A single capture must never replace good artwork.
-                if (next.Known)
+                if (capturingAnew)
+                {
+                    Accept(next);
+                    dimmedCandidate = null;
+                }
+                else if (next.Known)
                 {
                     opaqueReference = next.Tile;
                     dimmedCandidate = null;
@@ -171,26 +218,49 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
                 }
                 else
                 {
-                    dimmedCandidate = next.Tile;
-                    nextCapture = now + 300; // confirm it soon
+                    // Confirm it soon. A background that keeps changing never is.
+                    nextCapture = now + (next.Familiar || dimmedCandidate is null ? 300 : 15000);
+                    dimmedCandidate = next.Familiar || dimmedCandidate is null ? next.Tile : null;
                 }
             }
             else
             {
                 dimmedCandidate = null;
-                if (!capturingOpaque)
+                if (capturingAnew)
+                    nextCapture = now + Math.Min(5000, 250 << Math.Min(missed++, 5));
+                else if (!capturingOpaque)
                     nextCapture = now + 15000;
             }
             _ = read.Exception;
             pending = null;
         }
-        if ((nativeIsOpaque || refreshWhileDimmed && opaqueReference is not null) && pending is null && sampling is null && now >= nextCapture)
+        if (pending is not null || sampling is not null)
+            return;
+        // Refused pictures of the dimmed bar must not delay the certain one of the lit bar.
+        if (nativeIsOpaque && !wasOpaque && (current is null || stale))
+            nextCapture = 0;
+        wasOpaque = nativeIsOpaque;
+        if (now < nextCapture)
+            return;
+        // Without a picture the whole bar would light up. Get one while nothing of it can be seen.
+        bool anew = !nativeIsOpaque && (current is null || stale) && paint is not null && Docked;
+        if (nativeIsOpaque || anew || refreshWhileDimmed && opaqueReference is not null)
         {
             nextCapture = now + (current is null ? 500 : 5000);
             capturingOpaque = nativeIsOpaque;
-            pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size, nativeIsOpaque ? null : opaqueReference, paint);
+            capturingAnew = anew;
+            pending = TaskbarArtwork.CaptureAsync(original.Window.Hwnd, original.Dock.Size, nativeIsOpaque, opaqueReference, paint);
         }
     }
+
+    public void Renew()
+    {
+        stale = true;
+        missed = 0;
+        nextCapture = 0;
+    }
+
+    private bool Docked => Native.TryGetWindowBounds(original.Window.Hwnd, out Rectangle bounds) && bounds == original.Dock;
 
     private static bool Same(ArtworkTile a, ArtworkTile b) => a.Pixels.AsSpan().SequenceEqual(b.Pixels);
 
@@ -201,6 +271,8 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
         kept = keep;
         if (keep)
             return;
+        stale = false;
+        missed = 0;
         opaqueReference = shot.Tile; // small accepted changes must not add up
         paint?.Adopt(shot.Tile.Pixels, shot.Paint);
         if (current is null)
@@ -216,8 +288,7 @@ internal sealed class TaskbarArtworkCache(TaskbarSnapshot original) : ITaskbarSt
         TakeSample(now);
         // The first picture is usually taken while the bar is hidden, where its paint cannot
         // be read. Take another as soon as it is docked, without waiting for the pointer to rest.
-        if (paint is { Ready: false } && opaqueReference is not null && now >= nextAdoption &&
-            Native.TryGetWindowBounds(original.Window.Hwnd, out Rectangle bounds) && bounds == original.Dock)
+        if (paint is { Ready: false } && opaqueReference is not null && now >= nextAdoption && Docked)
         {
             nextAdoption = now + 1000;
             nextCapture = 0;
