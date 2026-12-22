@@ -32,7 +32,7 @@ internal static partial class Integration
         Check(items.Items.Length == 3, "Unexpected sample icon layout.");
         CheckIconSmoothing(items, area);
         CheckSelectionIdle(report, items, area);
-        using var effect = new FadeEffect();
+        using var effect = new FadeEffect { PreferCopies = true };
         Check(effect.Update(items, area, 1) && effect.Count == 3, "Sample layout unavailable.");
         var radius = FadeSettings.Radius(1, area.Size);
         cache.Observe(items, true, 0);

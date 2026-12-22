@@ -150,10 +150,10 @@ internal static partial class Integration
         }
         Expect(lost == 0, $"the icon list was missed by {lost} of {reads} searches while the window order changed.");
 
-        foreach (bool live in new[] { true, false })
+        foreach (string kind in new[] { "live", "copied", "static" })
         {
-            string kind = live ? "live" : "static";
-            using var effect = new FadeEffect(() => shell.Desktop);
+            bool live = kind != "static";
+            using var effect = new FadeEffect(() => shell.Desktop) { PreferCopies = kind == "copied" };
             var items = new DesktopItems(shell.Desktop, shell.List, area, live ? Color.Empty : Color.SteelBlue, icons, Live: live ? layer : null);
             Check(effect.Update(items, area, 1), "The sample covers were not created.");
             bool Frame()
@@ -271,7 +271,7 @@ internal static partial class Integration
             Change(other, work);
             Change(items, work);
             int left = OwnCovers(shell.Desktop).Length;
-            Expect(least == icons.Length && left <= (live ? 3 : icons.Length),
+            Expect(least == icons.Length && left <= (live ? FadeBands.Opaque : icons.Length),
                 $"{kind}: at least {least}/{icons.Length} masked while the wallpaper changed its kind and back, {left} covers left.");
         }
 
@@ -350,14 +350,14 @@ internal static partial class Integration
             Watch(400);
         }
         void Reread() => NotifyWinEvent(0x800B, shell.List, -4, 2);
-        void Case(string name, int milliseconds, Action start, Action? during = null)
+        void Case(string name, int milliseconds, Action start, Action? during = null, int limit = 40)
         {
             Settle();
             start();
             var (longest, total, least) = Watch(milliseconds, during);
             Interlocked.Exchange(ref faults, 0);
             // A frame can sample the instant between the desktop's move and the next tick.
-            expect(longest < 40, $"{name}: at least {least}/{icons.Length} icons masked, longest exposure {longest:0} ms, total {total:0} ms.");
+            expect(longest < limit, $"{name}: at least {least}/{icons.Length} icons masked, longest exposure {longest:0} ms, total {total:0} ms.");
         }
         void Fail(int count, Func<Rectangle, bool, DesktopItems?, DesktopItems> how)
         {
@@ -384,6 +384,28 @@ internal static partial class Integration
             shell.Raise(shell.Desktop);
         });
         hook!.Dispose();
+        // An app covers the desktop for a while, then goes away again.
+        foreach (var (covered, raised) in new[] { (300, false), (2000, false), (2000, true) })
+        {
+            Settle();
+            int during = 0;
+            Case($"context: an app covered the desktop for {covered} ms{(raised ? ", then Win+D" : "")}", covered + 1500, () =>
+            {
+                Native.SetWindowPos(shell.App, 0, area.X, area.Y, area.Width, area.Height, 0x10);
+                Native.ShowWindow(shell.App, 8);
+                shell.Raise(shell.App);
+                Watch(covered);
+                during = OwnCovers(shell.Desktop).Length;
+                if (raised)
+                    shell.Raise(shell.Desktop); // in front of the app and the masks
+                else
+                    Native.ShowWindow(shell.App, 0);
+            }, limit: raised ? 220 : 40); // Here nothing gets the focus as in a real Win+D, so the app only notices at its next look.
+            Native.ShowWindow(shell.App, 0);
+            Native.SetWindowPos(shell.App, 0, area.X + 900, area.Y + 300, 500, 300, 0x14);
+            int after = OwnCovers(shell.Desktop).Length;
+            expect((covered < 1000 || during == 1) && after >= 2, $"context: {during} window left while covered for {covered} ms, {after} afterwards.");
+        }
         var random = new Random(7);
         long next = 0;
         Case("context: 150 clicks from the bar to the desktop", 6000, () => { }, () =>

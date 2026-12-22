@@ -10,6 +10,7 @@ internal static class Native
     internal const int WsExNoActivate = 0x08000000;
     internal const int WsExToolWindow = 0x80;
     internal const int WsExTopmost = 0x8;
+    internal const int WsExNoRedirectionBitmap = 0x200000;
     internal const int GwNext = 2;
     internal const int GwPrevious = 3;
     internal const int GwOwner = 4;

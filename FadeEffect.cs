@@ -71,6 +71,8 @@ internal sealed class FadeEffect : IDisposable
     private int lastIdleDuration;
     private int lastTailDuration;
     private bool blending;
+    private bool copies; // some bands copy the screen instead of showing a live view
+    private long sourceCheckAt;
 
     private readonly Func<nint> foregroundWindow;
 
@@ -88,6 +90,10 @@ internal sealed class FadeEffect : IDisposable
     internal string? Failure { get; private set; }
     internal Action<string, double>? Timing { get; set; }
     internal Func<IconCover, nint[], bool>? ApplyFilter { get; set; }
+
+    // Copies take video memory and time to start. They are for when Windows refuses the views.
+    internal bool PreferCopies { get; set; }
+    internal (nint Window, Point Location) ShownWallpaper => bands[FadeBands.Opaque]?.Window.Wallpaper ?? default;
     internal bool RetryingWallpaperFilter => filterRetryAt != 0;
 
     // For the log: only trouble with the covers and changes to them.
@@ -123,10 +129,11 @@ internal sealed class FadeEffect : IDisposable
         }
         else if (live != items.Live)
         {
-            // The bands copy what is on the screen, whichever window draws it.
+            // The copies show what is on the screen, whichever window draws it.
             filterRefreshAt = repaintAt = 0;
             foreach (BandWindow band in bands.OfType<BandWindow>())
                 band.LastRepaint = 0;
+            sourceCheckAt = 0;
             Report?.Invoke("live wallpaper window changed");
         }
 
@@ -614,12 +621,10 @@ internal sealed class FadeEffect : IDisposable
         int smoothing, long frameTime, Func<Point?>? latest, bool blocked, out bool overDesktop)
     {
         overDesktop = pointer.HasValue;
-        magnifier ??= new Magnifier();
-        if (!magnifier.Initialize())
-            return Fail("Magnification initialization");
-
         if (!EnsureBand(FadeBands.Opaque))
             return Fail("Opaque band creation");
+        if (!FollowWallpaper())
+            return Fail("Wallpaper view");
 
         if (pointer != warmupPointer)
         {
@@ -627,25 +632,25 @@ internal sealed class FadeEffect : IDisposable
             lastPointerMotion = frameTime;
         }
 
-        bool deferColdSetup = latest is not null;
+        bool deferColdSetup = copies && latest is not null;
         int warming = 0;
         if (forcedWarmup == 0)
             forcedWarmup = frameTime + 210;
         if (!deferColdSetup || frameTime >= nextWarmup &&
             (!pointer.HasValue || frameTime - lastPointerMotion >= 80 || frameTime >= forcedWarmup))
         {
-            int capacity = deferColdSetup && artworkTiles.Count < layout.Count ? FadeBands.PartialCapacity :
+            int capacity = (deferColdSetup || !copies) && artworkTiles.Count < layout.Count ? FadeBands.PartialCapacity :
                 pointer.HasValue ? partialDemand : Math.Max(1, partialDemand);
             for (int index = 1; index <= capacity; index++)
             {
-                if (bands[index] is null)
-                {
-                    warming = index;
-                    break;
-                }
+                if (bands[index] is not null)
+                    continue;
+                warming = index;
+                if (!EnsureBand(index))
+                    return Fail("Transition band creation");
+                if (copies)
+                    break; // they take too long to start several in one frame
             }
-            if (warming != 0 && !EnsureBand(warming))
-                return Fail("Transition band creation");
             if (warming != 0)
             {
                 nextWarmup = Environment.TickCount64 + 55;
@@ -663,7 +668,7 @@ internal sealed class FadeEffect : IDisposable
         long filterTiming = StartTiming();
         if (RetryingWallpaperFilter && now < filterRetryAt)
             return Fail("Magnification exclusion filter");
-        if (RetryingWallpaperFilter || membershipChanged || now >= filterRefreshAt || OcclusionChanged())
+        if (copies && (RetryingWallpaperFilter || membershipChanged || now >= filterRefreshAt || OcclusionChanged()))
         {
             if (!UpdateFilters())
             {
@@ -748,7 +753,7 @@ internal sealed class FadeEffect : IDisposable
         {
             if (bands[slot] is not { } band || !band.Window.LiveReady(frameTime))
                 continue;
-            if (band.Region.Count != 0 || frameTime - band.LastRepaint < 125 ||
+            if (band.Window.IsView || band.Region.Count != 0 || frameTime - band.LastRepaint < 125 ||
                 (blending && shades > 0))
                 ready.Add(slot);
             else if (standby == 0 || band.LastRepaint > bands[standby]!.LastRepaint)
@@ -879,6 +884,8 @@ internal sealed class FadeEffect : IDisposable
 
     private bool RepaintLive(BandWindow opaqueBand, long frameTime, int warming, int readyCount, bool blend)
     {
+        if (!copies)
+            return true;
         BandWindow? refresh = null;
         if (opaqueBand.Window.NeedsLiveFrame && !opaqueBand.Window.FullyOccluded)
             refresh = opaqueBand;
@@ -971,16 +978,105 @@ internal sealed class FadeEffect : IDisposable
             return true;
 
         long start = StartTiming();
-        var window = new IconCover(bandBounds, Color.Empty);
-        if (!window.CreateMagnifier())
+        bool wanted = !PreferCopies && !copies;
+        if (wanted && WallpaperWindow() is null)
+            return false; // the desktop is changing
+        if ((wanted ? OpenView() : null) is not { } window)
         {
-            window.Dispose();
-            return false;
+            magnifier ??= new Magnifier();
+            if (!magnifier.Initialize())
+                return false;
+            window = new IconCover(bandBounds, Color.Empty);
+            if (!window.CreateMagnifier())
+            {
+                window.Dispose();
+                return false;
+            }
+            if (wanted)
+                Report?.Invoke("Windows refused a view of the wallpaper, copying it instead");
+            copies = true;
         }
         RecordTiming("band setup", start);
         bands[index] = new BandWindow(window);
         placementChecked = false;
         return true;
+    }
+
+    private IconCover? OpenView()
+    {
+        if (WallpaperWindow() is not { } source)
+            return null;
+        var window = new IconCover(bandBounds, Color.Empty, forView: true);
+        if (window.CreateView(source.Window, source.Location))
+            return window;
+        window.Dispose();
+        return null;
+    }
+
+    // Wallpaper Engine can hide or replace its window before the icons are read again.
+    // Until then, whatever Explorer shows below the icons is the wallpaper.
+    private (nint Window, Point Location)? WallpaperWindow()
+    {
+        // It moves when a display is added to the left of the primary one or above it.
+        if (live is { } known && Native.IsWindowVisible(known.Source) && Native.TryGetWindowBounds(known.Source, out Rectangle current))
+            return (known.Source, current.Location);
+        foreach (nint window in WindowStack.Snapshot().SkipWhile(window => window != desktop).Skip(1))
+            if (Native.IsWindowVisible(window) && Native.WindowClass(window) is "WorkerW" or "Progman" &&
+                Native.TryGetWindowBounds(window, out Rectangle bounds) && bounds.Contains(monitor))
+                return (window, bounds.Location);
+        return null;
+    }
+
+    // Also while an app covers the desktop, so that the masks are right when it comes back.
+    internal bool FollowWallpaper()
+    {
+        if (live is null || bands[FadeBands.Opaque] is null)
+            return true;
+        long now = Environment.TickCount64;
+        bool check = now >= sourceCheckAt;
+        if (check)
+            sourceCheckAt = now + 1000;
+        if (WallpaperWindow() is not { } source)
+            return true; // the desktop is changing
+        foreach (BandWindow band in bands.OfType<BandWindow>())
+            if (!band.Window.FollowWallpaper(source.Window, source.Location, check))
+                return false;
+        return true;
+    }
+
+    // While an app covers the desktop: only the masks stay, because without them every icon
+    // would show for a moment afterwards. The views need no memory for that.
+    internal void Rest()
+    {
+        RemoveArtwork();
+        if (retired.Count != 0 && (covers.Count != 0 || bands[FadeBands.Opaque]?.Region.Count > 0))
+            DropRetired();
+        for (int index = 1; index < FadeBands.Opaque; index++)
+        {
+            bands[index]?.Window.Dispose();
+            bands[index] = null;
+        }
+        blending = false;
+        if (!copies || PreferCopies || retired.Count != 0)
+            return;
+        // Windows refused a view earlier. That may have been for a moment only.
+        if (bands[FadeBands.Opaque] is { Window.IsView: false } copy && OpenView() is { } window)
+        {
+            bands[FadeBands.Opaque] = new BandWindow(window);
+            placementChecked = false;
+            PlaceMasks();
+            MaskAll();
+            copy.Window.Dispose();
+        }
+        if (bands[FadeBands.Opaque]?.Window.IsView != false)
+            CloseMagnifier();
+    }
+
+    // First thing when the desktop comes back, because it can be in front of them.
+    internal void PlaceMasks()
+    {
+        if (layout.Count != 0 && Native.IsWindowVisible(desktop))
+            Arrange(live is null ? covers.Values : bands.OfType<BandWindow>().Select(band => band.Window));
     }
 
     private bool ApplyRegions(HashSet<Rectangle>?[] desired, ReadOnlySpan<byte> opacityBySlot, bool fixedLayers)
@@ -1285,6 +1381,7 @@ internal sealed class FadeEffect : IDisposable
 
     private void CloseMagnifier()
     {
+        copies = false;
         magnifier?.Dispose();
         magnifier = null;
     }

@@ -12,8 +12,9 @@ internal sealed class IconCover : NativeWindow, IDisposable
     private bool sourceSet;
     private nint[] excluded = [];
     private long readyAt = long.MaxValue;
+    private WallpaperView? view;
 
-    internal IconCover(Rectangle bounds, Color color, StaticWallpaper? picture = null)
+    internal IconCover(Rectangle bounds, Color color, StaticWallpaper? picture = null, bool forView = false)
     {
         Bounds = bounds;
         this.color = color;
@@ -21,7 +22,8 @@ internal sealed class IconCover : NativeWindow, IDisposable
         CreateHandle(new CreateParams
         {
             Style = unchecked((int)0x80000000), // WS_POPUP
-            ExStyle = Native.WsExLayered | Native.WsExTransparent | Native.WsExNoActivate | Native.WsExToolWindow,
+            ExStyle = Native.WsExLayered | Native.WsExTransparent | Native.WsExNoActivate | Native.WsExToolWindow |
+                (forView ? Native.WsExNoRedirectionBitmap : 0),
             X = bounds.X,
             Y = bounds.Y,
             Width = bounds.Width,
@@ -33,6 +35,21 @@ internal sealed class IconCover : NativeWindow, IDisposable
 
     internal bool FullyOccluded { get; set; }
 
+    internal bool IsView => view is not null;
+    internal (nint Window, Point Location) Wallpaper => view?.Shown ?? default;
+
+    internal bool CreateView(nint source, Point location)
+    {
+        view = new WallpaperView(Handle, Bounds);
+        readyAt = 0;
+        // One pixel, to see whether Windows allows it. The first region replaces it.
+        return SetOpacity(0) && view.Follow(source, location) && view.Show([new Rectangle(Bounds.Location, new Size(1, 1))]);
+    }
+
+    // Where the wallpaper is now. Checks now and then that Windows still shows it.
+    internal bool FollowWallpaper(nint source, Point location, bool check) =>
+        view is null || view.Shown == (source, location) && !(check && view.Lost) || view.Follow(source, location);
+
     internal bool CreateMagnifier()
     {
         if (!SetOpacity(0))
@@ -43,7 +60,7 @@ internal sealed class IconCover : NativeWindow, IDisposable
 
     internal bool SetMagnifierFilter(nint[] windows)
     {
-        if (excluded.AsSpan().SequenceEqual(windows))
+        if (IsView || excluded.AsSpan().SequenceEqual(windows))
             return true;
         if (!Magnifier.Filter(magnified, windows))
             return false;
@@ -53,6 +70,8 @@ internal sealed class IconCover : NativeWindow, IDisposable
 
     internal bool RefreshMagnifier(bool renewSource = false)
     {
+        if (IsView)
+            return true;
         // The capture rectangle is fixed for the lifetime of the cover.
         // Repainting samples the current filtered scene without resetting it.
         if (!sourceSet || renewSource)
@@ -73,11 +92,10 @@ internal sealed class IconCover : NativeWindow, IDisposable
     internal bool LiveReady(long now) => now >= readyAt;
     internal bool NeedsLiveFrame => readyAt == long.MaxValue;
 
-
-
-
-    internal bool SetRegion(IEnumerable<Rectangle> tiles)
+    internal bool SetRegion(HashSet<Rectangle> tiles)
     {
+        if (view?.Show(tiles) == false)
+            return false;
         nint union = CreateRectRgn(0, 0, 0, 0);
         if (union == 0)
             return false;
@@ -182,5 +200,9 @@ internal sealed class IconCover : NativeWindow, IDisposable
         }
     }
 
-    public void Dispose() => DestroyHandle();
+    public void Dispose()
+    {
+        view?.Dispose();
+        DestroyHandle();
+    }
 }

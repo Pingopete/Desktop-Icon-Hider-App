@@ -4,11 +4,11 @@ A Windows 10 tray utility that fades native desktop icons individually on the pr
 
 ## Run
 
-For an installed copy, exit any existing tray instance and run the [Windows installer](installer/DesktopIconHider-1.1.6-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. With its Startup switch enabled, it runs when you sign in to Windows. The app requires the .NET 8 Desktop Runtime for x64.
+For an installed copy, exit any existing tray instance and run the [Windows installer](installer/DesktopIconHider-1.1.7-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. With its Startup switch enabled, it runs when you sign in to Windows. The app requires the .NET 8 Desktop Runtime for x64.
 
 To update, exit through the tray menu or run `DesktopIconHider.exe --exit`, then run the newer MSI. It replaces the installed version in the same location. Your settings are stored in your Windows profile and carry forward. The tray menu shows the running version.
 
-For the portable build, extract all four files from the [portable ZIP](installer/DesktopIconHider-1.1.6.zip) into one folder and run `DesktopIconHider.exe`.
+For the portable build, extract all four files from the [portable ZIP](installer/DesktopIconHider-1.1.7.zip) into one folder and run `DesktopIconHider.exe`.
 
 Double-click the tray icon or choose **Settings**. The window has no title bar: drag it by any empty area, and close it with the X or Esc.
 
@@ -31,7 +31,7 @@ While you drag, only the icons inside the selection marquee or under the dragged
 
 The app caches icon positions and reuses unchanged fade regions. It listens for Explorer layout changes and refreshes after dragging, renaming, closing a desktop menu or changing display scale. With Wallpaper Engine it also checks the layout every 15 seconds, more often if notifications are unavailable. Moving an icon does not discard the pictures of the others. While another window covers the desktop the icons stay masked, so Win+D does not flash all of them.
 
-The app automatically detects when Wallpaper Engine is providing the primary display's backdrop. It uses filtered live magnification in that mode. For a Windows picture, it reads the image and its placement from Windows and caches the rendered background on the primary display. Windows solid colors also work. Explorer continues to receive shortcut input in each mode.
+The app automatically detects when Wallpaper Engine is providing the primary display's backdrop. It masks icons there with live views of the wallpaper window, which Windows composes itself, so they take no graphics memory. If Windows refuses a view, the app copies the wallpaper with filtered live magnification instead. While an app covers the desktop for more than a second, only the masks stay, and the icon pictures are released until the desktop is back. For a Windows picture, it reads the image and its placement from Windows and caches the rendered background on the primary display. Windows solid colors also work. Explorer continues to receive shortcut input in each mode.
 
 ## Taskbar
 
@@ -47,7 +47,7 @@ Both fade modes share **Fade radius**, **Fully visible distance**, **Fade smooth
 
 Near-pointer icon fading continues when the pointer is over the primary taskbar.
 
-The local gradient prepares its layers in the background when it first activates. During preparation you can move directly onto the bar to access it. The prepared layers stay hidden and idle in fullscreen so the fade can resume quickly afterward. If the layers cannot be shown, the whole bar fades evenly while the app tries again.
+The local gradient prepares its layers in the background when it first activates. During preparation you can move directly onto the bar to access it. The layers are released after a second in fullscreen and prepared again afterward. If the layers cannot be shown, the whole bar fades evenly while the app tries again.
 
 With Windows auto-hide on, the app leaves it on to keep the original desktop grid and maximized work area. It controls the position and opacity of the native bar while active. A fullscreen or borderless app covering the primary desktop keeps the bar hidden, so it is ready as soon as you press Win+D or open Start. Disabling the option or exiting restores the native bar.
 
@@ -71,7 +71,7 @@ The application also accepts --wallpaper-diagnostic followed by a report path fo
 
 The `--artwork-catalog` check reads the live Shell icons and tests bitmap reuse. The `--artwork-pixels` fixture checks the cached fade, native selection, and switching the cache off. Both take a report path.
 
-`--icon-transitions` and `--hover-plates` check focus, selection, moves, hand-over to Explorer and the hover highlight on a temporary list view. `--desktop-return` reorders the windows of a simulated desktop while the covers are placed, fails icon reads and swaps the wallpaper window, and checks that no icon is bared. `--taskbar-states`, `--taskbar-windows` and `--taskbar-coverage` put the taskbar fade through lost opacity, lost stacking order, slides, Explorer hangs and restarts, display changes and random event sequences on simulated taskbars. `--taskbar-hover` checks that painted highlights reach the artwork in time. `--strip-steps` measures the band width and rounding error of the cached taskbar's fade. `--hdr-fade` checks the colors of fading artwork through the blend that Windows uses in HDR. `--bar-probe` reads the real taskbar and changes nothing. `--theme` switches the menu and settings window between light and dark, saves pictures of both and checks **Start with Windows** in a temporary registry key. `assets/Make-Icon.ps1` redraws the app icon.
+`--icon-transitions` and `--hover-plates` check focus, selection, moves, hand-over to Explorer and the hover highlight on a temporary list view. `--cover-memory` checks that the masks use no graphics memory and are back at once after an app covered the desktop. `--desktop-return` reorders the windows of a simulated desktop while the covers are placed, fails icon reads and swaps the wallpaper window, and checks that no icon is bared. `--taskbar-states`, `--taskbar-windows` and `--taskbar-coverage` put the taskbar fade through lost opacity, lost stacking order, slides, Explorer hangs and restarts, display changes and random event sequences on simulated taskbars. `--taskbar-hover` checks that painted highlights reach the artwork in time. `--strip-steps` measures the band width and rounding error of the cached taskbar's fade. `--hdr-fade` checks the colors of fading artwork through the blend that Windows uses in HDR. `--bar-probe` reads the real taskbar and changes nothing. `--theme` switches the menu and settings window between light and dark, saves pictures of both and checks **Start with Windows** in a temporary registry key. `assets/Make-Icon.ps1` redraws the app icon.
 
 The `--taskbar-lease` integration check exercises settings, ordinary startup, fullscreen transitions and crash recovery using an isolated fixture. Build the integration project with `-p:DefineConstants=NATIVE_TASKBAR_FADE` to include the tray startup check. The `--taskbar-gradient` check measures strip geometry and, on an interactive desktop, the rendered colors. The `--taskbar-readiness` check reads the current state. Only run `--native-taskbar-trial` on a free primary desktop with Windows auto-hide enabled and no other taskbar controller. It briefly changes the real taskbar position and opacity and checks restoration, both work areas and icon positions.
 

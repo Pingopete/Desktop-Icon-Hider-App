@@ -41,7 +41,7 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
     private ITaskbarGradient? gradient;
     private TaskbarSnapshot? gradientFor;
     private int gradientFailures;
-    private long gradientRetry;
+    private long gradientRetry, uncoveredAt;
     private long lookChangedAt;
     private bool renewAgain;
     private long lastPointerMotion;
@@ -370,6 +370,11 @@ internal sealed class TaskbarFadeController(ITaskbarShell shell, string journalP
         if (preferences.CacheIconArtwork || !preferences.LocalTaskbarFade || state != State.Leased)
             return target;
         if (gradient is not null && (gradientFor!.Window != original.Window || gradientFor.Dock != original.Dock))
+            DropGradient();
+        // Hiding the layers would not release their graphics memory.
+        if (!input.Fullscreen || target != 0)
+            uncoveredAt = now;
+        else if (now - uncoveredAt >= 1000)
             DropGradient();
         if (gradient is null && now >= gradientRetry && !input.Fullscreen)
         {

@@ -94,7 +94,8 @@ internal sealed class HiderContext : ApplicationContext
     private uint snapshotDpi;
     private int generation;
     private bool paused;
-    private bool covered;
+    private bool covered, resting; // resting: the graphics memory is released
+    private long coveredSince;
     private readonly DesktopCoverage coverage = new(includeMaximized: true);
     private readonly TextWriter? iconTrace;
     private readonly Func<Rectangle, bool, DesktopItems?, DesktopItems> readDesktop;
@@ -304,6 +305,8 @@ internal sealed class HiderContext : ApplicationContext
             TraceIcons("suspended for a covering window");
             if (!covered)
             {
+                coveredSince = now;
+                resting = false;
                 desktopDrag.Reset();
                 settling.Clear();
                 wasDragging = false;
@@ -314,6 +317,14 @@ internal sealed class HiderContext : ApplicationContext
             }
             covered = true;
             timer.Interval = 30;
+            if (!effect.FollowWallpaper())
+                TraceIcons("wallpaper view not available");
+            // Not for a quick look at another window.
+            if (!resting && now - coveredSince >= 1000)
+            {
+                effect.Rest();
+                resting = true;
+            }
             ShowStatus("Icon fade paused while the desktop is covered");
             if (!preferences.CacheIconArtwork)
                 return;
@@ -329,7 +340,7 @@ internal sealed class HiderContext : ApplicationContext
                 changed ??= "icon list hidden";
             // The covers for a live wallpaper copy the screen, so they stay right while
             // Wallpaper Engine changes its window. The next reads find the new one.
-            if (hiddenSince != 0 || current.Live?.StillAvailable() == false)
+            if (hiddenSince != 0 || !(desktopCovered && resting) && current.Live?.StillAvailable() == false)
                 nextRead = Math.Min(nextRead, now + (hiddenSince == 0 && current.Live!.HostAvailable() ? ReadInterval : RetryInterval));
             if (changed is not null)
             {
@@ -341,6 +352,7 @@ internal sealed class HiderContext : ApplicationContext
         if (desktopReturned)
         {
             covered = false;
+            effect.PlaceMasks();
             nextRead = 0;
             // Nothing was tried in the meantime, so an old failure does not count.
             hiddenSince = failedSince = stoppedSince = 0;
@@ -383,7 +395,8 @@ internal sealed class HiderContext : ApplicationContext
                     snapshotDpi = dpi;
                     failedSince = stoppedSince = 0;
                     layoutCache.Bind(snapshot.List, snapshot.Selected);
-                    nextRead = now + (layoutCache.Watching && snapshot.Live is not null ? LayoutResync : ReadInterval);
+                    nextRead = now + (desktopCovered && resting || layoutCache.Watching && snapshot.Live is not null ?
+                        LayoutResync : ReadInterval);
                     updated = true;
                 }
             }
