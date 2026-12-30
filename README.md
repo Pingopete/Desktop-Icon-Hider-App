@@ -4,11 +4,11 @@ A Windows 10 tray utility that fades native desktop icons individually on the pr
 
 ## Run
 
-For an installed copy, exit any existing tray instance and run the [Windows installer](installer/DesktopIconHider-1.1.7-x64.msi). It installs for the current user, adds **Desktop Icon Hider** to Start, and registers it in Windows **Settings → Apps → Startup**. With its Startup switch enabled, it runs when you sign in to Windows. The app requires the .NET 8 Desktop Runtime for x64.
+**[Download the latest version](https://github.com/Pingopete/Desktop-Icon-Hider-App/releases/latest)** and run `DesktopIconHider-Setup-<version>.exe`. It needs 64-bit Windows 10 and nothing else: the .NET files it uses are included. It installs for the current user without administrator rights, adds **Desktop Icon Hider** to Start, starts it, and registers it in Windows **Settings → Apps → Startup**. The file is not signed, so Windows may show "Windows protected your PC": choose **More info**, then **Run anyway**. To remove the app, use Windows **Settings → Apps**.
 
-To update, exit through the tray menu or run `DesktopIconHider.exe --exit`, then run the newer MSI. It replaces the installed version in the same location. Your settings are stored in your Windows profile and carry forward. The tray menu shows the running version.
+To update, run the newer setup. It closes the running copy and replaces it in the same location. Your settings are stored in your Windows profile and carry forward. The tray menu shows the running version.
 
-For the portable build, extract all four files from the [portable ZIP](installer/DesktopIconHider-1.1.7.zip) into one folder and run `DesktopIconHider.exe`.
+For the portable build, extract all four files from `DesktopIconHider-<version>.zip` on the same page into one folder and run `DesktopIconHider.exe`. It requires the .NET 8 Desktop Runtime for x64, or a newer one.
 
 Double-click the tray icon or choose **Settings**. The window has no title bar: drag it by any empty area, and close it with the X or Esc.
 
@@ -62,6 +62,8 @@ Each change is recorded in `%LOCALAPPDATA%\DesktopIconHider\taskbar.log`, which 
 Build with the .NET 8 SDK on Windows. To include the taskbar controls, use `dotnet build DesktopIconHider.csproj -c Release -p:EnableNativeTaskbarFade=true`.
 
 Run `powershell -NoProfile -ExecutionPolicy Bypass -File installer\Deploy.ps1` to build, package, install and start the app in one step. It raises `Version` when the installed copy already has it, closes the running copy with `--exit`, checks the installed files and goes back to the previous version if the new one does not start. It also writes the ZIP and MSI to `bin/Release` and refreshes `bin/Release/TestBuild`. Add `-BuildOnly` to stop before the installed copy is touched.
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File installer\Build-Setup.ps1` to build the setup EXE for a release in `bin/Release`. It packs the app with the .NET 10 Desktop Runtime of the build PC, so that PC needs the .NET 10 SDK too. `installer/Setup.cs` is the setup program; `/quiet` installs without a window.
 
 To package by hand, raise `Version` in `DesktopIconHider.csproj` for each release. From PowerShell, run `installer/Build-Installer.ps1 -AppSource <build folder> -OutputPath <msi path>` to package the four framework-dependent build files with WiX. The installer uses the build's version. The verification script checks the Start menu, startup registration and extracted payload. Pass `-PreviousInstallerPath` to verify the upgrade against an earlier release.
 

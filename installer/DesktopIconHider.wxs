@@ -11,6 +11,7 @@
     <Icon Id="AppIcon.ico" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
     <Launch Condition="Installed OR VersionNT64" Message="Desktop Icon Hider requires 64-bit Windows." />
 
     <StandardDirectory Id="LocalAppDataFolder">

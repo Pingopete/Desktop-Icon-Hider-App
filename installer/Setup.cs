@@ -11,6 +11,8 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 internal static class Setup
 {
     private const string Product = "Desktop Icon Hider";
@@ -29,6 +31,7 @@ internal static class Setup
     [STAThread]
     private static int Main(string[] args)
     {
+        SetDefaultDllDirectories(0x800); // System32 only: a downloads folder can hold a DLL with the name of a Windows one.
         bool quiet = args.Any(arg => arg.Equals("/quiet", StringComparison.OrdinalIgnoreCase));
         if (quiet)
         {
@@ -64,6 +67,10 @@ internal static class Setup
     {
         if (!Environment.Is64BitOperatingSystem || Environment.OSVersion.Version.Major < 10)
             throw new SetupException(Product + " needs 64-bit Windows 10 or later.");
+        string owner = SessionUser();
+        if (owner.Length > 0 && !owner.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            throw new SetupException("This would install it for " + Environment.UserName + " instead of " + owner +
+                ". Run the setup normally, not as administrator.");
         Version installed = InstalledVersion();
         if (installed != null && installed > new Version(Own.Major, Own.Minor, Own.Build))
             throw new SetupException("A newer version (" + installed + ") is already installed.");
@@ -71,13 +78,14 @@ internal static class Setup
         string work = Path.Combine(Path.GetTempPath(), "DesktopIconHider-" + Guid.NewGuid().ToString("N"));
         string log = Path.Combine(Path.GetTempPath(), "DesktopIconHider-setup.log");
         Directory.CreateDirectory(work);
+        bool closed = false;
         try
         {
             string package = Path.Combine(work, "DesktopIconHider.msi");
             using (Stream source = Assembly.GetExecutingAssembly().GetManifestResourceStream("DesktopIconHider.msi"))
             using (FileStream target = File.Create(package))
                 source.CopyTo(target);
-            CloseRunningCopy();
+            closed = CloseRunningCopy();
             // Installing the same version again repairs it.
             string repair = MsiQueryProductStateW(ProductInfo.Code) == 5 ? " REINSTALL=ALL REINSTALLMODE=amus" : "";
             string arguments = "/i \"" + package + "\" /qn /norestart /l*v \"" + log +
@@ -102,6 +110,16 @@ internal static class Setup
             if (!File.Exists(App))
                 throw new SetupException("The installed app is missing.\nDetails: " + log);
         }
+        catch
+        {
+            // Windows has put the previous version back.
+            if (closed && File.Exists(App))
+            {
+                try { Start(); }
+                catch (Exception) { }
+            }
+            throw;
+        }
         finally
         {
             try { Directory.Delete(work, true); }
@@ -114,8 +132,9 @@ internal static class Setup
     }
 
     // The same path as Exit in the tray menu, so the icons and the taskbar are back before files are replaced.
-    private static void CloseRunningCopy()
+    private static bool CloseRunningCopy()
     {
+        bool closed = false;
         const string manual = "Desktop Icon Hider is still running. Choose Exit in its tray menu, then try again.";
         try
         {
@@ -136,6 +155,7 @@ internal static class Setup
                     }
                     catch (AbandonedMutexException) { } // Expected: the app ends while it owns the mutex.
                     running.ReleaseMutex();
+                    closed = true;
                 }
             }
         }
@@ -150,7 +170,7 @@ internal static class Setup
             foreach (Process process in left)
                 process.Dispose();
             if (!any)
-                return;
+                return closed;
             Thread.Sleep(100);
         }
         throw new SetupException(manual);
@@ -196,7 +216,8 @@ internal static class Setup
             MaximizeBox = MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             Text = Product + " Setup";
-            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            using (Stream icon = Assembly.GetExecutingAssembly().GetManifestResourceStream("DesktopIconHider.ico"))
+                Icon = new Icon(icon);
 
             var picture = new PictureBox { Bounds = new Rectangle(24, 24, 48, 48), SizeMode = PictureBoxSizeMode.Zoom };
             using (Stream icon = Assembly.GetExecutingAssembly().GetManifestResourceStream("DesktopIconHider.ico"))
@@ -296,6 +317,23 @@ internal static class Setup
         }
     }
 
+    // The user whose desktop this is, or nothing when Windows does not say.
+    private static string SessionUser()
+    {
+        IntPtr name;
+        int bytes;
+        if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 5, out name, out bytes))
+            return "";
+        try { return Marshal.PtrToStringUni(name) ?? ""; }
+        finally { WTSFreeMemory(name); }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetDefaultDllDirectories(uint flags);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int kind, out IntPtr value, out int bytes);
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr value);
     [DllImport("msi.dll", CharSet = CharSet.Unicode)]
     private static extern uint MsiEnumRelatedProductsW(string upgradeCode, uint reserved, uint index, StringBuilder product);
     [DllImport("msi.dll", CharSet = CharSet.Unicode)]
