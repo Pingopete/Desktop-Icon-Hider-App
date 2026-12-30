@@ -45,8 +45,8 @@ if ($version.ToString(3) -ne $appVersion.ToString(3)) { throw 'The installer and
 
 $upgrade = @(Read-InstallerRow 'SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Attributes` FROM `Upgrade` WHERE `ActionProperty` = ''WIX_UPGRADE_DETECTED''' 4)
 if ($upgrade[0] -ne $family -or $upgrade[1] -or [version]$upgrade[2] -ne $version -or
-    (([int]$upgrade[3]) -band 514) -ne 0) { # Exclude OnlyDetect and VersionMaxInclusive.
-    throw 'The installer must replace earlier versions in its upgrade family.'
+    (([int]$upgrade[3]) -band 514) -ne 512) { # VersionMaxInclusive without OnlyDetect.
+    throw 'The installer must replace the same and earlier versions in its upgrade family.'
 }
 $detect = [int]@(Read-InstallerRow 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''FindRelatedProducts''' 1)[0]
 $initialize = [int]@(Read-InstallerRow 'SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = ''InstallInitialize''' 1)[0]

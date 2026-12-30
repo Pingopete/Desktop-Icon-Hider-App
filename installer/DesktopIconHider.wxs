@@ -6,7 +6,7 @@
            UpgradeCode="31203541-1316-4fe9-bb43-51a326d81e4b"
            Scope="perUser"
            InstallerVersion="500">
-    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of Desktop Icon Hider is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Desktop Icon Hider is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AppIcon.ico" SourceFile="$(var.AppIcon)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
@@ -23,7 +23,9 @@
     <Component Id="AppFiles" Directory="INSTALLFOLDER" Guid="27053367-ceb9-4121-9a45-2dbabe53251f" Bitness="always64">
       <File Id="AppExe" Source="$(var.AppSource)\DesktopIconHider.exe" />
       <File Id="AppDll" Source="$(var.AppSource)\DesktopIconHider.dll" />
+      <?ifndef var.Runtime ?>
       <File Id="AppDeps" Source="$(var.AppSource)\DesktopIconHider.deps.json" />
+      <?endif ?>
       <File Id="AppRuntime" Source="$(var.AppSource)\DesktopIconHider.runtimeconfig.json" />
       <RegistryValue Root="HKCU" Key="Software\DesktopIconHider" Name="InstallLocation"
                      Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
@@ -36,9 +38,24 @@
                      Name="Desktop Icon Hider" Type="string" Value="&quot;[#AppExe]&quot;" KeyPath="yes" />
     </Component>
 
+    <!-- Hands the icons and the taskbar back to Windows before the files are removed. -->
+    <CustomAction Id="CloseApp" FileRef="AppExe" ExeCommand="--exit" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseApp" Before="InstallValidate" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <?ifdef var.Runtime ?>
+    <ComponentGroup Id="RuntimeFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.Runtime)\**" />
+    </ComponentGroup>
+    <?endif ?>
+
     <Feature Id="InstallApp" Title="Desktop Icon Hider" Level="1">
       <ComponentRef Id="AppFiles" />
       <ComponentRef Id="StartupEntry" />
+      <?ifdef var.Runtime ?>
+      <ComponentGroupRef Id="RuntimeFiles" />
+      <?endif ?>
     </Feature>
   </Package>
 </Wix>
